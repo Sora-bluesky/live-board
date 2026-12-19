@@ -7,6 +7,12 @@
       "source": "C:/path/to/plugin-data/sessions"
     },
     {
+      "id": "antigravity",
+      "name": "Antigravity sessions",
+      "adapter": "antigravity-sessions",
+      "source": "C:/path/to/antigravity"
+    },
+    {
       "id": "winsmux",
       "name": "winsmux",
       "adapter": "winsmux-backlog",

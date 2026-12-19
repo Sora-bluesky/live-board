@@ -1,7 +1,7 @@
 "use strict";
 
 const labels = { todo: "未着手", doing: "進行中", blocked: "待ち", done: "済み" };
-const sourceLabels = { "p-run": labels.doing, "p-hold": labels.todo, "p-wait": labels.blocked, "p-owner": "自分待ち", "p-sora": "自分待ち" };
+const sourceLabels = { "p-run": labels.doing, "p-hold": labels.todo, "p-wait": labels.blocked, "p-owner": "自分待ち", "p-sora": "自分待ち", "p-done": labels.done };
 const statusLabel = (status, table = labels) => Object.hasOwn(table, status) ? table[status] : `不明（${status}）`;
 const statuses = Object.keys(labels);
 const viewNames = { "for-you": "あなた向け", projects: "プロジェクト", summary: "概要", timeline: "タイムライン", backlog: "バックログ", board: "ボード", list: "一覧", releases: "リリース" };
@@ -16,6 +16,11 @@ const views = {
   releases: renderReleases,
 };
 const sortKeys = ["id", "title", "status", "phase", "version", "deps", "blocked_by"];
+const boardGroups = ["none", "phase", "version", "folder", "parent", "agent"];
+const defaultDisplay = { tags: true, activity: true, meta: true, pr: true, footer: true };
+let pointerDownInContent = false;
+let pendingBackgroundRender = false;
+const eventElement = (event) => event?.target?.closest ? event.target : event?.target?.parentElement || null;
 const routeDefaults = { view: "summary", projectId: "", q: "", status: "", phase: "", version: "", ready: false, owner: false, group: "none", issue: "", sort: "id", direction: "asc", type: "", page: 1, homeTab: "waiting" };
 const viewer = readViewer();
 const state = {
@@ -23,9 +28,11 @@ const state = {
   projects: [], projectSummaries: null, summaryError: "", summaryRequestNumber: 0, catalogRequestNumber: 0,
   snapshot: null, fetchError: "", routeNotice: "", connection: "接続を準備中",
   starting: false, sidebarCollapsed: false, sidebarOpen: false, disclosures: new Map(), detailOpener: null, copyFeedback: null, shortcutsOpener: null,
-  starred: viewer.starred, recents: viewer.recents, visitedProject: "", pendingIssueVisit: false,
+  starred: viewer.starred, recents: viewer.recents, display: viewer.display, displayMenuOpen: false, drawerWide: viewer.drawerWide,
+  visitedProject: "", pendingIssueVisit: false,
   projectSnapshots: new Map(), projectRequests: new Map(), projectErrors: new Map(),
   searchQuery: "", searchOpen: false, searchIndex: 0, searchItems: [],
+  qfText: "", qfDoing: false, qfOwner: false, qfBlocked: false, qfAgents: [],
 };
 const globalView = (view = state.view) => view === "projects" || view === "for-you";
 const $ = (selector) => document.querySelector(selector);
@@ -35,7 +42,7 @@ const escape = (value) => String(value ?? "").replace(/[&<>"']/g, (char) => ({
 const count = (value) => new Intl.NumberFormat("ja-JP").format(value);
 const empty = (message = "該当する課題はありません。") => `<p class="empty">${escape(message)}</p>`;
 const lozenge = (status) => `<span class="lozenge s-${escape(status)}">${escape(statusLabel(status))}</span>`;
-const versionBadge = (version) => rows().versions.length ? `<span class="version-badge">${escape(version || "版なし")}</span>` : "";
+const versionBadge = (version, snapshot = state.snapshot) => snapshot?.last_good?.rows?.versions?.length ? `<span class="version-badge">${escape(version || "版なし")}</span>` : "";
 const labelBadge = (task) => task.label ? `<span class="label-badge">${escape(task.label)}</span>` : "";
 const blockMark = (task) => task.blocked_by ? '<span class="block-mark">ブロック中</span>' : "";
 const ownerStatus = (status) => status === "p-owner" || status === "p-sora";
@@ -47,18 +54,27 @@ const panel = (title, body, className = "") => `<section class="panel ${classNam
 function readViewer() {
   try {
     const value = JSON.parse(localStorage.getItem("live-board.viewer"));
+    const rawDisplay = value?.display && typeof value.display === "object" ? value.display : {};
+    const display = Object.fromEntries(Object.keys(defaultDisplay).map((key) => [key, typeof rawDisplay[key] === "boolean" ? rawDisplay[key] : defaultDisplay[key]]));
     return {
       starred: [...new Set((Array.isArray(value?.starred) ? value.starred : []).filter((id) => typeof id === "string"))],
       recents: (Array.isArray(value?.recents) ? value.recents : []).filter((item) => item && typeof item.projectId === "string" && typeof item.issue === "string"),
+      display,
+      drawerWide: value?.drawerWide === true,
     };
   } catch {
-    return { starred: [], recents: [] };
+    return { starred: [], recents: [], display: { ...defaultDisplay }, drawerWide: false };
   }
 }
 
 function saveViewer() {
   try {
-    localStorage.setItem("live-board.viewer", JSON.stringify({ starred: state.starred, recents: state.recents }));
+    localStorage.setItem("live-board.viewer", JSON.stringify({
+      starred: state.starred,
+      recents: state.recents,
+      display: state.display,
+      drawerWide: state.drawerWide,
+    }));
   } catch { /* Viewer conveniences also work in memory when storage is unavailable. */ }
 }
 
@@ -98,14 +114,25 @@ function parseHash(hash = location.hash) {
     sort: params.get("sort") === "name" ? "name" : "updated",
     direction: ["asc", "desc"].includes(params.get("direction")) ? params.get("direction") : params.get("sort") === "name" ? "asc" : "desc",
   };
-  if (view === "for-you") return { ...routeDefaults, view, homeTab: ["waiting", "doing", "starred", "recent"].includes(params.get("tab")) ? params.get("tab") : "waiting" };
+  if (view === "for-you") {
+    const homeTab = ["waiting", "doing", "starred", "recent", "board"].includes(params.get("tab")) ? params.get("tab") : "waiting";
+    const group = ["none", "folder", "parent", "agent"].includes(params.get("group")) ? params.get("group") : "none";
+    return {
+      ...routeDefaults,
+      view,
+      homeTab,
+      group,
+      projectId: homeTab === "board" ? params.get("project") || "" : "",
+      issue: homeTab === "board" ? params.get("issue") || params.get("task") || "" : "",
+    };
+  }
   return {
     ...routeDefaults,
     view,
     projectId: params.get("project") || "",
     q: params.get("q") || "", status: params.get("status") || "",
     phase: params.get("phase") || "", version: params.get("version") || "", ready: params.get("ready") === "1", owner: params.get("owner") === "1" || params.get("sora") === "1",
-    group: ["none", "phase", "version"].includes(params.get("group")) ? params.get("group") : "none",
+    group: boardGroups.includes(params.get("group")) ? params.get("group") : "none",
     issue: params.get("issue") || params.get("task") || "",
     sort: sortKeys.includes(params.get("sort")) ? params.get("sort") : "id",
     direction: params.get("direction") === "desc" ? "desc" : "asc",
@@ -122,7 +149,7 @@ function hashFor(patch = {}) {
   const defaults = route.view === "projects" ? { ...routeDefaults, sort: "updated", direction: "desc" } : routeDefaults;
   for (const [key, fallback] of Object.entries(defaults)) {
     if (route.view === "projects" && !["q", "sort", "direction", "type", "page"].includes(key)) continue;
-    if (route.view === "for-you" && key !== "homeTab") continue;
+    if (route.view === "for-you" && key !== "homeTab" && !(route.homeTab === "board" && ["group", "projectId", "issue"].includes(key))) continue;
     if (!globalView(route.view) && ["type", "page", "homeTab"].includes(key)) continue;
     if (key === "view" || route[key] === fallback) continue;
     params.set(key === "projectId" ? "project" : key === "homeTab" ? "tab" : key, key === "ready" || key === "owner" ? "1" : route[key]);
@@ -140,14 +167,15 @@ function applyRoute(route, replace = false) {
     }
     route = { ...route, projectId: first.id };
   }
-  if (first && route.projectId === state.projectId && route.issue && state.snapshot?.last_good
+  if (!globalView(route.view) && first && route.projectId === state.projectId && route.issue && state.snapshot?.last_good
     && !rows().tasks.some((task) => task.id === route.issue)) {
     notice = `課題「${route.issue}」が見つからないため、先頭のプロジェクト「${first.name}」に戻りました。課題の選択を解除しました。`;
     route = { ...route, projectId: first.id, issue: "" };
   }
-  const projectChanged = route.projectId !== state.projectId;
-  const issueChanged = route.issue !== state.issue;
-  if (projectChanged) {
+  const sameView = route.view === state.view && route.homeTab === state.homeTab;
+  const projectChanged = !globalView(route.view) && (route.projectId !== state.projectId || globalView(state.view));
+  const issueChanged = route.issue !== state.issue || (globalView(route.view) && route.projectId !== state.projectId);
+  if (projectChanged || (globalView(route.view) && !globalView(state.view))) {
     state.snapshot = null;
     state.fetchError = "";
     state.disclosures.clear();
@@ -165,7 +193,11 @@ function applyRoute(route, replace = false) {
   state.routeNotice = notice;
   const hash = hashFor();
   if (location.hash !== hash) history[replace ? "replaceState" : "pushState"](null, "", hash);
+  const scrollY = sameView && !projectChanged && typeof window !== "undefined" ? window.scrollY : null;
   render();
+  if (scrollY != null && typeof window !== "undefined" && typeof window.scrollTo === "function") {
+    window.scrollTo(0, scrollY);
+  }
   renderFreshness();
   return projectChanged;
 }
@@ -276,8 +308,8 @@ function progressLine(task, snapshot = state.snapshot) {
   return `<div class="progress-line">進捗 ${escape(item.count)}${item.total != null ? ` / ${escape(item.total)}` : ""}${item.label ? `（${escape(item.label)}）` : ""}${item.count > 0 && item.last_changed_at ? `・最終更新 <span data-progress-changed="${escape(item.last_changed_at)}">${elapsedAge(item.last_changed_at)}前</span>` : ""}</div>`;
 }
 
-function activityLine(task) {
-  const activity = state.snapshot?.activity?.items.find(item => item.card === task.id);
+function activityLine(task, snapshot = state.snapshot) {
+  const activity = snapshot?.activity?.items.find(item => item.card === task.id);
   if (!activity) return "";
   const age = activityAge(activity.heartbeat_at);
   return `<div class="activity-line${age.stale ? " activity-stale" : ""}" data-activity-heartbeat="${escape(activity.heartbeat_at)}" title="最終通知 ${escape(formatTime(activity.heartbeat_at, true))}">いま: ${escape(activity.step)}${activity.detail ? `（${escape(activity.detail)}）` : ""}・<span class="activity-age">${escape(age.text)}</span></div>`;
@@ -352,8 +384,10 @@ function directoryProjects() {
   });
 }
 
+const isSessionAdapter = (adapter) => adapter === "claude-sessions" || adapter === "antigravity-sessions";
+
 function compareSessionProjects(a, b) {
-  const sessionA = a.adapter === "claude-sessions", sessionB = b.adapter === "claude-sessions";
+  const sessionA = isSessionAdapter(a.adapter), sessionB = isSessionAdapter(b.adapter);
   if (sessionA !== sessionB) return sessionA ? -1 : 1;
   if (!sessionA) return 0;
   return Number(Boolean(b.session_active)) - Number(Boolean(a.session_active))
@@ -409,18 +443,174 @@ function projectReadBadge(projectId) {
   return `<span class="project-error project-read-state" title="${escape(message)}">読み込み失敗・${loadedAt ? `最終正常 ${escape(formatTime(loadedAt))}` : "未取得"}</span>`;
 }
 
+const agentList = ["Antigravity", "Claude", "Codex", "計画台帳"];
+const agentPillClass = (agent) => ({ Antigravity: "agent-ag", Claude: "agent-claude", Codex: "agent-codex", "計画台帳": "agent-plan" }[agent] || "");
+
+function taskAgent(project, task) {
+  const adapter = project?.adapter || "";
+  if (["親GM", "子セッション", "サブエージェント", "Antigravity"].includes(task.phase)) return "Antigravity";
+  if (task.id.includes(":") && (adapter === "claude-sessions" || isSessionAdapter(adapter))) return "Claude";
+  if (adapter === "antigravity-sessions") return "Antigravity";
+  if (adapter === "claude-sessions") return "Claude";
+  if (adapter.includes("codex") || /\bcodex\b/i.test(`${task.note || ""} ${task.label || ""}`)) return "Codex";
+  return "計画台帳";
+}
+
+function taskParentId(task) {
+  const match = String(task.note || "").match(/(?:^|·\s*)親:([0-9a-f]{6,12})/i);
+  if (match) return match[1].toLowerCase();
+  if (task.phase === "親GM") return task.id.toLowerCase();
+  return "";
+}
+
+function taskElapsed(task, snapshot = state.snapshot) {
+  const activity = snapshot?.activity?.items.find((item) => item.card === task.id);
+  if (activity?.heartbeat_at) return `${elapsedAge(activity.heartbeat_at)}前`;
+  if (task.description_changed_at) return `${elapsedAge(task.description_changed_at)}前`;
+  const item = snapshot?.progress?.items?.[task.id];
+  if (item) return `${item.count}${item.total != null ? `/${item.total}` : ""}`;
+  return "";
+}
+
+function currentProjectSummary(projectId = state.projectId) {
+  return state.projectSummaries?.find((item) => item.id === projectId) || state.projects.find((item) => item.id === projectId) || null;
+}
+
+function hasQuickFilters() {
+  return Boolean(state.qfText || state.qfDoing || state.qfOwner || state.qfBlocked || state.qfAgents.length);
+}
+
+function isBoardOwnerWaiting(project, task) {
+  return isOwnerWaiting({ project: project || { id: state.projectId }, task })
+    || /要確認|質問待ち|sora待ち/i.test(String(task.label || ""));
+}
+
+function isBoardBlocked(project, task) {
+  return (task.status === "blocked" || (task.status !== "done" && Boolean(task.blocked_by)))
+    && !isBoardOwnerWaiting(project, task);
+}
+
+function matchesQuickFilters(project, task, snapshot = state.snapshot) {
+  if (state.qfDoing && task.status !== "doing") return false;
+  if (state.qfOwner || state.qfBlocked) {
+    const owner = isBoardOwnerWaiting(project, task);
+    const blocked = isBoardBlocked(project, task);
+    if (state.qfOwner && state.qfBlocked) {
+      if (!owner && !blocked) return false;
+    } else if (state.qfOwner && !owner) return false;
+    else if (state.qfBlocked && !blocked) return false;
+  }
+  if (state.qfAgents.length) {
+    const selectedExecAgents = state.qfAgents.filter((a) => a !== "計画台帳");
+    const includePlan = state.qfAgents.includes("計画台帳");
+    const agent = taskAgent(project, task);
+    if (selectedExecAgents.length && includePlan) {
+      const isExecMatch = selectedExecAgents.includes(agent);
+      const isScopedPlanMatch = agent === "計画台帳" && Boolean(project?.agent) && selectedExecAgents.includes(project.agent);
+      if (!isExecMatch && !isScopedPlanMatch) return false;
+    } else if (!state.qfAgents.includes(agent)) {
+      return false;
+    }
+  }
+  const needle = state.qfText.trim().toLocaleLowerCase("ja");
+  if (!needle) return true;
+  const activity = snapshot?.activity?.items.find((item) => item.card === task.id);
+  const haystack = `${project?.name || ""} ${project?.id || ""} ${task.id} ${task.title} ${task.note || ""} ${task.label || ""} ${activity?.step || ""} ${activity?.detail || ""}`.toLocaleLowerCase("ja");
+  return haystack.includes(needle);
+}
+
+function renderQuickFilters() {
+  return `<div class="quick-filters" role="region" aria-label="クイック絞り込み"><label class="search-field"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg><input type="search" data-qf-search value="${escape(state.qfText)}" placeholder="キーワードで絞り込む" aria-label="ボードを絞り込む" /></label><div class="qf-pills"><button type="button" class="qf-chip" data-qf-toggle="doing" aria-pressed="${state.qfDoing}">進行中のみ</button><button type="button" class="qf-chip" data-qf-toggle="owner" aria-pressed="${state.qfOwner}">自分待ちのみ</button><button type="button" class="qf-chip" data-qf-toggle="blocked" aria-pressed="${state.qfBlocked}">ブロックのみ</button>${agentList.map((agent) => `<button type="button" class="qf-chip" data-qf-agent="${agent}" aria-pressed="${state.qfAgents.includes(agent)}">${agent}</button>`).join("")}${hasQuickFilters() ? '<button type="button" class="text-button" data-qf-clear>クリア</button>' : ""}</div></div>`;
+}
+
+function renderDisplayMenu() {
+  const items = [
+    ["tags", "フォルダ・親・ラベル"],
+    ["activity", "いま動いている作業"],
+    ["meta", "更新・進捗"],
+    ["pr", "PR 状態"],
+    ["footer", "カード下部（ID・実行主体・時間）"],
+  ];
+  return `<div class="display-menu-wrap"><button type="button" class="display-trigger" data-display-toggle aria-expanded="${state.displayMenuOpen}" aria-haspopup="true">表示設定</button>${state.displayMenuOpen ? `<div class="display-popover" role="group" aria-label="カードに表示する項目">${items.map(([key, label]) => `<label class="display-option"><input type="checkbox" data-display-key="${key}" ${state.display[key] ? "checked" : ""} /><span>${label}</span></label>`).join("")}</div>` : ""}</div>`;
+}
+
+function boardToolbar(groupValue, crossBoard = false, summaryText = "課題を選ぶと詳細を表示") {
+  const optionItems = crossBoard
+    ? [["none", "なし"], ["folder", "作業フォルダ"], ["parent", "親セッション"], ["agent", "エージェント"]]
+    : [["none", "なし"], ["phase", "段階"], ...(rows().versions.length ? [["version", "版"]] : []), ["parent", "親セッション"], ["agent", "エージェント"]];
+  return `<div class="board-toolbar"><p class="note board-count-note">${escape(summaryText)}</p><div class="board-toolbar-controls"><label>グループ化<select id="board-group" data-group>${optionItems.map(([val, label]) => `<option value="${val}" ${groupValue === val ? "selected" : ""}>${label}</option>`).join("")}</select></label>${renderDisplayMenu()}</div></div>`;
+}
+
+function crossBoardBodyHtml(group) {
+  const all = allIssues().map(({ project, task }) => {
+    const summary = currentProjectSummary(project.id) || project;
+    const snapshot = state.projectSnapshots.get(project.id);
+    return { project: summary, task, snapshot };
+  });
+  const filtered = all.filter(({ project, task, snapshot }) => matchesQuickFilters(project, task, snapshot));
+  const summaryText = `${count(filtered.length)} / ${count(all.length)} 件を表示（課題を選ぶと詳細を表示）`;
+  const columnsFor = (items) => `<div class="board-columns">${statuses.map((status) => {
+    const children = items.filter(({ task }) => task.status === status);
+    return `<section class="board-column" aria-label="${labels[status]}"><h3>${lozenge(status)}<span class="count">${count(children.length)}</span></h3><div class="card-list">${children.map(({ project, task, snapshot }) => boardCard(task, project, snapshot, true)).join("") || empty("課題なし")}</div></section>`;
+  }).join("")}</div>`;
+  let body = "";
+  if (group === "none") body = columnsFor(filtered);
+  else if (group === "folder") {
+    const sortedFolders = (state.projectSummaries || state.projects).filter((project) => filtered.some((item) => item.project.id === project.id));
+    body = sortedFolders.map((project) => {
+      const children = filtered.filter((item) => item.project.id === project.id);
+      return disclosure(`cross:folder:${project.id}`, `<strong>${escape(project.name)}</strong><span class="count">${count(children.length)}件</span>`, columnsFor(children), "swimlane");
+    }).join("") || empty();
+  } else if (group === "parent") {
+    const titleById = new Map();
+    for (const { task } of all) {
+      if (task.phase === "親GM" || !task.id.includes(":")) titleById.set(task.id.toLowerCase(), task.title);
+    }
+    const groups = new Map();
+    for (const item of filtered) {
+      const pid = taskParentId(item.task) || "__none__";
+      if (!groups.has(pid)) groups.set(pid, []);
+      groups.get(pid).push(item);
+    }
+    const keys = [...groups.keys()].sort((a, b) => a === "__none__" ? 1 : b === "__none__" ? -1 : a.localeCompare(b));
+    body = keys.map((pid) => {
+      const children = groups.get(pid);
+      const label = pid === "__none__" ? "単独セッション / その他" : `親:${pid}${titleById.has(pid) ? ` · ${titleById.get(pid)}` : ""}`;
+      return disclosure(`cross:parent:${pid}`, `<strong>${escape(label)}</strong><span class="count">${count(children.length)}件</span>`, columnsFor(children), "swimlane");
+    }).join("") || empty();
+  } else {
+    body = agentList.filter((agent) => filtered.some((item) => taskAgent(item.project, item.task) === agent)).map((agent) => {
+      const children = filtered.filter((item) => taskAgent(item.project, item.task) === agent);
+      return disclosure(`cross:agent:${agent}`, `<strong>${escape(agent)}</strong><span class="count">${count(children.length)}件</span>`, columnsFor(children), "swimlane");
+    }).join("") || empty();
+  }
+  return { summaryText, body };
+}
+
+function renderCrossBoard() {
+  const group = ["none", "folder", "parent", "agent"].includes(state.group) ? state.group : "none";
+  const { summaryText, body } = crossBoardBodyHtml(group);
+  return `${renderQuickFilters()}${boardToolbar(group, true, summaryText)}<div class="board-view-body" data-board-body="1">${body}</div>`;
+}
+
 function renderForYou() {
-  const starred = (state.projectSummaries || []).filter((project) => state.starred.includes(project.id));
-  const cards = starred.map((project) => `<article class="starred-project-card"><div class="card-project-heading"><a href="${escape(projectHash(project.id))}">${projectIcon(project)}<strong>${escape(project.name)}</strong></a>${starButton(project.id)}</div>${projectReadBadge(project.id)}${project.counts ? progressCounts(project.counts.done, project.total, project.name) : '<p class="note">未取得</p>'}<p class="note">自分待ち ${waitingCount(project) ?? "未取得"}</p>${projectPRSummary(project)}${projectLoadState(project)}</article>`).join("");
-  const tabs = [["waiting", "自分待ち"], ["doing", "進行中"], ["starred", "スター付き"], ["recent", "最近見た"]];
-  const navigation = `<nav class="home-tabs project-tabs" aria-label="あなた向けの課題">${tabs.map(([id, title]) => `<a href="${escape(hashFor({ homeTab: id }))}" ${state.homeTab === id ? 'aria-current="page"' : ""}>${title}</a>`).join("")}</nav>`;
-  const list = homeIssues().map(({ project, task }) => `<li><a class="cross-issue-row" href="${escape(projectHash(project.id, task.id))}" data-cross-issue="${escape(task.id)}" data-project="${escape(project.id)}"><span class="cross-project-name">${escape(project.name)}${projectReadBadge(project.id)}</span><span class="issue-key">${escape(task.id)}</span><div class="issue-title">${escape(task.title)}${labelBadge(task)}${prFlags(task)}${descriptionLine(task)}${progressLine(task, state.projectSnapshots.get(project.id))}</div>${lozenge(task.status)}</a></li>`).join("");
+  const tabs = [["board", "すべてのボード"], ["waiting", "自分待ち"], ["doing", "進行中"], ["starred", "スター付き"], ["recent", "最近見た"]];
+  const navigation = `<nav class="home-tabs project-tabs" aria-label="あなた向けの課題">${tabs.map(([id, title]) => `<a href="${escape(hashFor({ homeTab: id, ...(id === "board" ? {} : { group: "none", projectId: "", issue: "" }) }))}" ${state.homeTab === id ? 'aria-current="page"' : ""}>${title}</a>`).join("")}</nav>`;
   const errors = state.projects.flatMap((project) => {
     const snapshot = state.projectSnapshots.get(project.id);
     const { message, loadedAt } = projectReadState(project.id);
     const warnings = snapshot?.last_good?.warnings || [];
     if (!message && !warnings.length) return [];
     return [`<p class="project-error">${escape(project.name)}: ${escape(message || warnings.join(" / "))}${loadedAt ? `（最後に読めた時刻: ${escape(formatTime(loadedAt, true))}）` : "（未取得）"}</p>`];
+  }).join("");
+  if (state.homeTab === "board") {
+    return `${navigation}${errors}${renderCrossBoard()}`;
+  }
+  const starred = (state.projectSummaries || []).filter((project) => state.starred.includes(project.id));
+  const cards = starred.map((project) => `<article class="starred-project-card"><div class="card-project-heading"><a href="${escape(projectHash(project.id))}">${projectIcon(project)}<strong>${escape(project.name)}</strong></a>${starButton(project.id)}</div>${projectReadBadge(project.id)}${project.counts ? progressCounts(project.counts.done, project.total, project.name) : '<p class="note">未取得</p>'}<p class="note">自分待ち ${waitingCount(project) ?? "未取得"}</p>${projectPRSummary(project)}${projectLoadState(project)}</article>`).join("");
+  const list = homeIssues().map(({ project, task }) => {
+    const projectSnapshot = state.projectSnapshots.get(project.id);
+    return `<li><a class="cross-issue-row" href="${escape(projectHash(project.id, task.id))}" data-cross-issue="${escape(task.id)}" data-project="${escape(project.id)}"><span class="cross-project-name">${escape(project.name)}${projectReadBadge(project.id)}</span><span class="issue-key">${escape(task.id)}</span><div class="issue-title">${escape(task.title)}${labelBadge(task)}${prFlags(task)}${descriptionLine(task)}${progressLine(task, projectSnapshot)}${activityLine(task, projectSnapshot)}</div>${lozenge(task.status)}</a></li>`;
   }).join("");
   return `<section class="starred-projects"><div class="section-heading"><h2>スター付きプロジェクト</h2><a href="#projects">すべてのプロジェクトを表示</a></div><div class="project-cards">${cards || '<p class="note">プロジェクトにスターを付けると、ここに表示されます</p>'}</div></section>${navigation}${errors}<p class="note home-count">${count(homeIssues().length)} 件の課題</p>${list ? `<ul class="cross-issue-list">${list}</ul>` : empty("該当する課題はありません。")}`;
 }
@@ -431,10 +621,12 @@ function renderSidebar() {
   const recent = recentItems();
   $("#nav-recent").innerHTML = recent.map((item) => `<a href="${escape(projectHash(item.project.id, item.issue))}">${item.issue ? `<span class="nav-issue-key">${escape(item.issue)}</span><span>${escape(item.task?.title || item.issue)}<small>${escape(item.project.name)}</small>${projectReadBadge(item.project.id)}</span>` : `${projectIcon(item.project)}<span>${escape(item.project.name)}${projectReadBadge(item.project.id)}</span>`}</a>`).join("") || '<p class="note">まだ履歴はありません。</p>';
   $("#nav-starred").innerHTML = starred.map(projectLink).join("") || '<p class="note">スター付きはありません。</p>';
-  const sessions = (state.projectSummaries || []).filter(project => project.adapter === "claude-sessions").sort(compareSessionProjects);
+  const sessions = (state.projectSummaries || []).filter(project => isSessionAdapter(project.adapter)).sort(compareSessionProjects);
   const ids = [...new Set([...sessions.map(project => project.id), ...state.starred, ...recent.map((item) => item.project.id)])];
   $("#nav-projects").innerHTML = ids.map((id) => state.projects.find((project) => project.id === id)).filter(Boolean).map(projectLink).join("") + '<a class="all-projects-link" href="#projects">すべてのプロジェクトを表示</a>';
-  if (state.view === "for-you") $("#for-you-link").setAttribute("aria-current", "page");
+  if (state.view === "for-you" && state.homeTab === "board") $("#all-boards-link")?.setAttribute("aria-current", "page");
+  else $("#all-boards-link")?.removeAttribute("aria-current");
+  if (state.view === "for-you" && state.homeTab !== "board") $("#for-you-link").setAttribute("aria-current", "page");
   else $("#for-you-link").removeAttribute("aria-current");
 }
 
@@ -555,29 +747,72 @@ function renderBacklog() {
   }).join("") || empty();
 }
 
-function boardCard(task) {
-  return `<article class="board-card ${task.id === state.issue ? "selected" : ""}"><a class="card-link" href="${escape(hashFor({ issue: task.id }))}" data-issue="${escape(task.id)}" title="${escape(task.title)}"><span class="card-title">${escape(task.title)}</span><span class="card-tags">${versionBadge(task.version)}${labelBadge(task)}${blockMark(task)}${ownerMark(task)}</span><span class="card-key"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 4h12v16H6zM9 12l2 2 4-4"/></svg>${escape(task.id)}</span></a>${descriptionLine(task)}${progressLine(task)}${activityLine(task)}${prDetails(task)}</article>`;
+function boardCard(task, project = null, snapshot = state.snapshot, crossBoard = false) {
+  const activeProject = project || currentProjectSummary();
+  const agent = taskAgent(activeProject, task);
+  const parentId = taskParentId(task);
+  const elapsed = taskElapsed(task, snapshot);
+  const isSelected = crossBoard ? (state.issue === task.id && state.projectId === activeProject?.id) : task.id === state.issue;
+  const href = crossBoard ? hashFor({ issue: task.id, projectId: activeProject?.id || "" }) : hashFor({ issue: task.id });
+  const linkAttrs = crossBoard
+    ? `data-drawer-issue="${escape(task.id)}" data-drawer-project="${escape(activeProject?.id || "")}"`
+    : `data-issue="${escape(task.id)}"`;
+  const tagsHtml = state.display.tags
+    ? `<span class="card-tags">${crossBoard && activeProject ? `<span class="folder-pill">${escape(activeProject.name)}</span>` : ""}${parentId ? `<span class="parent-pill">親:${escape(parentId)}</span>` : ""}${versionBadge(task.version, snapshot)}${labelBadge(task)}${blockMark(task)}${ownerMark(task)}</span>`
+    : "";
+  const footerHtml = state.display.footer
+    ? `<span class="card-footer"><span class="card-footer-left">${task.status === "doing" ? '<span class="live-pulse" aria-hidden="true"></span>' : ""}<span class="card-key"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 4h12v16H6zM9 12l2 2 4-4"/></svg>${escape(task.id)}</span>${agent ? `<span class="agent-pill ${agentPillClass(agent)}">${escape(agent)}</span>` : ""}</span>${elapsed ? `<span class="card-elapsed">${escape(elapsed)}</span>` : ""}</span>`
+    : "";
+  return `<article class="board-card ${isSelected ? "selected" : ""}"><a class="card-link" href="${escape(href)}" ${linkAttrs} title="${escape(task.title)}"><span class="card-title">${escape(task.title)}</span>${tagsHtml}${footerHtml}</a>${state.display.activity ? activityLine(task, snapshot) : ""}${state.display.meta ? `${descriptionLine(task)}${progressLine(task, snapshot)}` : ""}${state.display.pr ? prDetails(task) : ""}</article>`;
 }
 
 function boardColumns(tasks) {
   return `<div class="board-columns">${statuses.map((status) => {
     const children = tasks.filter((task) => task.status === status);
-    const hidden = status === "done" && (state.group === "none" || (state.group === "version" && !rows().versions.length)) ? hiddenDone() : 0;
-    return `<section class="board-column" aria-label="${labels[status]}"><h3>${lozenge(status)}<span class="count">${children.length + hidden}</span></h3><div class="card-list">${children.map(boardCard).join("") || (hidden ? "" : empty("課題なし"))}${hidden ? `<p class="note">非表示の完了 ${count(hidden)} 件</p>` : ""}</div></section>`;
+    const hidden = status === "done" && (state.group === "none" || (state.group === "version" && !rows().versions.length)) && !hasQuickFilters() ? hiddenDone() : 0;
+    return `<section class="board-column" aria-label="${labels[status]}"><h3>${lozenge(status)}<span class="count">${children.length + hidden}</span></h3><div class="card-list">${children.map((task) => boardCard(task)).join("") || (hidden ? "" : empty("課題なし"))}${hidden ? `<p class="note">非表示の完了 ${count(hidden)} 件</p>` : ""}</div></section>`;
   }).join("")}</div>`;
 }
 
+function singleBoardBodyHtml(group) {
+  const project = currentProjectSummary();
+  const baseTasks = filteredTasks();
+  const tasks = baseTasks.filter((task) => matchesQuickFilters(project, task, state.snapshot));
+  if (group === "none") return boardColumns(tasks);
+  if (group === "parent" || group === "agent") {
+    const titleById = new Map();
+    if (group === "parent") {
+      for (const task of baseTasks) {
+        if (task.phase === "親GM" || !task.id.includes(":")) titleById.set(task.id.toLowerCase(), task.title);
+      }
+    }
+    const grouped = new Map();
+    for (const task of tasks) {
+      const key = group === "parent" ? (taskParentId(task) || "__none__") : taskAgent(project, task);
+      if (!grouped.has(key)) grouped.set(key, []);
+      grouped.get(key).push(task);
+    }
+    const keys = group === "agent"
+      ? agentList.filter((k) => grouped.has(k))
+      : [...grouped.keys()].sort((a, b) => a === "__none__" ? 1 : b === "__none__" ? -1 : a.localeCompare(b));
+    return keys.map((key) => {
+      const children = grouped.get(key);
+      const label = group === "parent"
+        ? (key === "__none__" ? "単独セッション / その他" : `親:${key}${titleById.has(key) ? ` · ${titleById.get(key)}` : ""}`)
+        : key;
+      return disclosure(`board:${group}:${key}`, `<strong>${escape(label)}</strong><span class="count">${children.length}件</span>`, boardColumns(children), "swimlane");
+    }).join("") || empty();
+  }
+  const groups = group === "phase" ? ordered(rows().phases) : [...ordered(rows().versions), { id: "", title: "版なし" }];
+  return groups.filter((item) => tasks.some((task) => task[group] === item.id)).map((item) => {
+    const children = tasks.filter((task) => task[group] === item.id);
+    return disclosure(`board:${group}:${item.id}`, `<strong>${escape(item.id)} ${escape(item.title)}</strong><span class="count">${children.length}件</span>`, boardColumns(children), "swimlane");
+  }).join("") || empty();
+}
+
 function renderBoard() {
-  const tasks = filteredTasks();
   const group = state.group === "version" && !rows().versions.length ? "none" : state.group;
-  const control = `<div class="board-toolbar"><p class="note">課題を選ぶと詳細を表示</p><label>グループ<select id="board-group" data-group><option value="none" ${group === "none" ? "selected" : ""}>なし</option><option value="phase" ${group === "phase" ? "selected" : ""}>段階</option>${rows().versions.length ? `<option value="version" ${group === "version" ? "selected" : ""}>版</option>` : ""}</select></label></div>`;
-  if (group === "none") return control + boardColumns(tasks);
-  const groups = state.group === "phase" ? ordered(rows().phases) : [...ordered(rows().versions), { id: "", title: "版なし" }];
-  const lanes = groups.filter((group) => tasks.some((task) => task[state.group] === group.id)).map((group) => {
-    const children = tasks.filter((task) => task[state.group] === group.id);
-    return disclosure(`board:${state.group}:${group.id}`, `<strong>${escape(group.id)} ${escape(group.title)}</strong><span class="count">${children.length}件</span>`, boardColumns(children), "swimlane");
-  }).join("");
-  return control + (lanes || empty());
+  return `${renderQuickFilters()}${boardToolbar(group, false)}<div class="board-view-body" data-board-body="1">${singleBoardBodyHtml(group)}</div>`;
 }
 
 function renderList() {
@@ -615,12 +850,12 @@ function options(items, selected, noVersion = false) {
 function renderShell() {
   const directory = state.view === "projects";
   const global = globalView();
-  const name = global ? viewNames[state.view] : state.projects.find((project) => project.id === state.projectId)?.name || "進捗盤";
+  const name = global ? (state.view === "for-you" && state.homeTab === "board" ? "すべてのボード（横断カンバン）" : viewNames[state.view]) : state.projects.find((project) => project.id === state.projectId)?.name || "進捗盤";
   $("#project-name").textContent = $("#breadcrumb-project").textContent = name;
   $("#project-star").innerHTML = global || !state.projectId ? "" : starButton(state.projectId);
   $("#route-notice").hidden = !state.routeNotice;
   $("#route-notice").textContent = state.routeNotice;
-  document.title = `${viewNames[state.view]}${global ? "" : ` · ${name}`} · live-board`;
+  document.title = `${state.view === "for-you" && state.homeTab === "board" ? "すべてのボード" : viewNames[state.view]}${global ? "" : ` · ${name}`} · live-board`;
   $("#project-breadcrumb").hidden = $("#project-tabs").hidden = global;
   $("#filters").hidden = global;
   $("#project-tools").hidden = !directory;
@@ -682,6 +917,8 @@ function render() {
   const focusedGroup = document.activeElement?.hasAttribute("data-group");
   const focusedStar = document.activeElement?.dataset.starProject;
   const focusedPage = document.activeElement?.dataset.page;
+  const qfEl = document.activeElement?.hasAttribute("data-qf-search") ? document.activeElement : null;
+  const focusedQf = qfEl ? [qfEl.selectionStart, qfEl.selectionEnd] : null;
   renderShell();
   const content = $("#content");
   content.setAttribute("aria-busy", (globalView() ? state.projectSummaries : state.snapshot) ? "false" : "true");
@@ -690,6 +927,11 @@ function render() {
   else if (focusedGroup) content.querySelector("[data-group]")?.focus({ preventScroll: true });
   else if (focusedStar) $(`[data-star-project="${CSS.escape(focusedStar)}"]`)?.focus({ preventScroll: true });
   else if (focusedPage) content.querySelector(`[data-page="${CSS.escape(focusedPage)}"]`)?.focus({ preventScroll: true });
+  else if (focusedQf) {
+    const input = content.querySelector("[data-qf-search]");
+    input?.focus({ preventScroll: true });
+    if (focusedQf[0] != null) input?.setSelectionRange?.(...focusedQf);
+  }
   renderIssuePanel();
   observeStickyHeaders();
 }
@@ -839,32 +1081,82 @@ async function checkCode() {
   } catch { /* The mobile copy has no health endpoint. */ }
 }
 
+function snapshotChanged(prev, next) {
+  if (!prev || !next) return prev !== next;
+  return prev.last_good?.loaded_at !== next.last_good?.loaded_at
+    || prev.pr_revision !== next.pr_revision
+    || prev.activity_revision !== next.activity_revision
+    || prev.progress_revision !== next.progress_revision
+    || prev.history_warning !== next.history_warning
+    || Boolean(prev.error) !== Boolean(next.error);
+}
+
+function summariesSignature(items) {
+  if (!Array.isArray(items)) return "";
+  return items.map((item) => `${item.id}:${item.source_mtime ?? ""}:${item.loaded_at ?? ""}:${item.session_active ? 1 : 0}:${item.owner_wait ?? ""}:${item.error?.message || ""}:${JSON.stringify(item.counts || null)}`).join("|");
+}
+
+function applyBackgroundRender() {
+  const content = $("#content");
+  const boardBody = content.querySelector?.("[data-board-body='1']");
+  if (boardBody && boardBody.dataset?.boardBody === "1") {
+    if (state.view === "for-you" && state.homeTab === "board") {
+      const group = ["none", "folder", "parent", "agent"].includes(state.group) ? state.group : "none";
+      const { summaryText, body } = crossBoardBodyHtml(group);
+      boardBody.innerHTML = body;
+      const countNote = content.querySelector?.(".board-count-note");
+      if (countNote) countNote.textContent = summaryText;
+      renderShell();
+      renderIssuePanel();
+      observeStickyHeaders();
+      return;
+    }
+    if (state.view === "board" && state.snapshot?.last_good) {
+      const group = state.group === "version" && !rows().versions.length ? "none" : state.group;
+      boardBody.innerHTML = singleBoardBodyHtml(group);
+      renderShell();
+      renderIssuePanel();
+      observeStickyHeaders();
+      return;
+    }
+  }
+  render();
+}
+
+function scheduleBackgroundRender() {
+  if (pointerDownInContent) {
+    pendingBackgroundRender = true;
+    return;
+  }
+  applyBackgroundRender();
+}
+
 async function refreshProject(id) {
   const request = (state.projectRequests.get(id) || 0) + 1;
   state.projectRequests.set(id, request);
   try {
     const snapshot = await readJson(`/api/projects/${encodeURIComponent(id)}`);
     if (request !== state.projectRequests.get(id) || !state.projects.some(project => project.id === id)) return;
+    const prevSnapshot = state.projectSnapshots.get(id);
+    const hadError = state.projectErrors.has(id);
     state.projectSnapshots.set(id, snapshot);
     state.projectErrors.delete(id);
     if (!globalView() && id === state.projectId) {
-      const changed = state.snapshot?.last_good?.loaded_at !== snapshot.last_good?.loaded_at
-        || state.snapshot?.pr_revision !== snapshot.pr_revision
-        || state.snapshot?.activity_revision !== snapshot.activity_revision
-        || state.snapshot?.progress_revision !== snapshot.progress_revision
-        || state.snapshot?.history_warning !== snapshot.history_warning || !state.snapshot;
+      const changed = snapshotChanged(state.snapshot, snapshot);
       state.snapshot = snapshot;
       state.fetchError = "";
       if (snapshot.last_good && state.issue && !snapshot.last_good.rows.tasks.some((task) => task.id === state.issue)) {
         if (applyRoute(parseHash(hashFor()), true)) await refresh();
-      } else if (changed || !snapshot.last_good) render();
-    } else if (globalView()) render();
+      } else if (changed || !snapshot.last_good) scheduleBackgroundRender();
+    } else if (globalView() && (hadError || snapshotChanged(prevSnapshot, snapshot))) {
+      scheduleBackgroundRender();
+    }
   } catch (error) {
     if (request !== state.projectRequests.get(id) || !state.projects.some(project => project.id === id)) return;
     const message = `データを取得できません（${error.message}）。接続が戻ると再取得します。`;
     state.projectErrors.set(id, message);
     if (!globalView() && id === state.projectId) state.fetchError = message;
-    if (globalView()) render();
+    if (globalView()) scheduleBackgroundRender();
   }
   renderSidebar();
   renderSearch();
@@ -881,9 +1173,10 @@ async function refreshSummary() {
   try {
     const summaries = await readJson("/api/summary");
     if (request !== state.summaryRequestNumber) return;
+    const changed = summariesSignature(state.projectSummaries) !== summariesSignature(summaries) || Boolean(state.summaryError);
     state.projectSummaries = summaries;
     state.summaryError = "";
-    if (globalView()) render();
+    if (globalView() && changed) scheduleBackgroundRender();
   } catch (error) {
     if (request !== state.summaryRequestNumber) return;
     state.summaryError = `プロジェクトの集計を取得できません（${error.message}）。接続が戻ると再取得します。`;
@@ -952,7 +1245,31 @@ function isRendered(element) {
   return true;
 }
 
+function drawerContext() {
+  const cross = globalView();
+  const projectId = state.projectId || "";
+  const snapshot = cross ? state.projectSnapshots.get(projectId) : state.snapshot;
+  const project = currentProjectSummary(projectId);
+  return { cross, projectId, project, snapshot, rows: snapshot?.last_good?.rows || { tasks: [], phases: [], versions: [] } };
+}
+
 function issueNeighbors() {
+  if (globalView()) {
+    const links = $("#content").querySelectorAll("a.card-link[data-drawer-issue]");
+    const seen = new Set();
+    const items = [];
+    for (const link of Array.from(links).filter(isRendered)) {
+      const key = `${link.dataset.drawerProject}:${link.dataset.drawerIssue}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      items.push({ projectId: link.dataset.drawerProject, issue: link.dataset.drawerIssue });
+    }
+    const index = items.findIndex((item) => item.issue === state.issue && item.projectId === state.projectId);
+    return {
+      previous: index > 0 ? items[index - 1] : null,
+      next: index >= 0 ? items[index + 1] || null : null,
+    };
+  }
   const links = $("#content").querySelectorAll("a.card-link[data-issue], a.issue-link[data-issue], a.issue-key[data-issue]");
   const ids = [...new Set(Array.from(links).filter(isRendered).map((link) => link.dataset.issue))];
   const index = ids.indexOf(state.issue);
@@ -960,19 +1277,23 @@ function issueNeighbors() {
 }
 
 function moveIssue(step) {
-  const issue = issueNeighbors()[step < 0 ? "previous" : "next"];
-  if (issue) navigate({ issue });
+  const target = issueNeighbors()[step < 0 ? "previous" : "next"];
+  if (!target) return;
+  if (typeof target === "object") navigate({ issue: target.issue, projectId: target.projectId });
+  else navigate({ issue: target });
 }
 
 function clipboardField(value) {
   return String(value ?? "").replace(/\r\n?/g, "\n");
 }
 
-function issueCopyText(task) {
+function issueCopyText(task, ctx = drawerContext()) {
   // Copy viewer fields only, never project configuration, notes or fetch errors.
-  const name = state.projects.find((project) => project.id === state.projectId)?.name || "進捗盤";
+  const name = ctx.project?.name || "進捗盤";
+  const phaseObj = ctx.rows.phases.find((item) => item.id === task.phase);
+  const phaseLabel = phaseObj && phaseObj.title !== phaseObj.id ? `${phaseObj.id} · ${phaseObj.title}` : task.phase;
   const lines = [`${clipboardField(name)} ${clipboardField(task.id)}: ${clipboardField(task.title)}`, `状態: ${clipboardField(statusLabel(task.status))}`];
-  if (task.phase) lines.push(`段階: ${clipboardField(phaseTitle(task.phase))}`);
+  if (task.phase) lines.push(`段階: ${clipboardField(phaseLabel)}`);
   if (task.version) lines.push(`版: ${clipboardField(task.version)}`);
   lines.push(`完了条件: ${clipboardField(task.done_when) || "—"}`);
   if (task.deps) lines.push(`依存先: ${clipboardField(splitKeys(task.deps).join(", "))}`);
@@ -998,58 +1319,83 @@ function finishIssueCopy(feedback, fallback) {
   if (fallback) { textarea.focus(); textarea.select(); }
 }
 
+function sessionRelationsHtml(task, ctx) {
+  if (!task) return "";
+  const pool = ctx.cross ? allIssues() : ctx.rows.tasks.map((item) => ({ project: ctx.project || { id: state.projectId }, task: item }));
+  const selfId = task.id.toLowerCase();
+  const pid = taskParentId(task);
+  const parentItem = pid && pid !== selfId ? pool.find(({ task: candidate }) => candidate.id.toLowerCase() === pid) : null;
+  const children = pool.filter(({ task: candidate }) => candidate.id.toLowerCase() !== selfId && taskParentId(candidate) === selfId);
+  if (!parentItem && !children.length) return "";
+  const makeLink = ({ project, task: rel }) => {
+    const attrs = ctx.cross
+      ? `data-drawer-issue="${escape(rel.id)}" data-drawer-project="${escape(project.id)}" href="${escape(hashFor({ issue: rel.id, projectId: project.id }))}"`
+      : `data-issue="${escape(rel.id)}" href="${escape(hashFor({ issue: rel.id }))}"`;
+    return `<li><a class="issue-link" ${attrs}><span class="issue-key">${escape(rel.id)}</span><span class="issue-title">${escape(rel.title)}</span></a>${lozenge(rel.status)}</li>`;
+  };
+  return `${parentItem ? `<section class="detail-section"><h3>親セッション</h3><ul class="dependency-list">${makeLink(parentItem)}</ul></section>` : ""}${children.length ? `<section class="detail-section"><h3>配下セッション（${count(children.length)}件）</h3><ul class="dependency-list">${children.map(makeLink).join("")}</ul></section>` : ""}`;
+}
+
 function renderIssuePanel() {
   const panel = $("#issue-panel");
   const previousIssue = panel.dataset.issue || "";
-  const changed = previousIssue !== state.issue || Boolean(state.issue) && panel.dataset.project !== state.projectId;
+  const ctx = drawerContext();
+  const changed = previousIssue !== state.issue || Boolean(state.issue) && panel.dataset.project !== ctx.projectId;
   const modal = Boolean(state.issue) && window.matchMedia("(max-width: 1199px)").matches;
   const focusedIssue = document.activeElement?.closest("#issue-panel [data-issue]")?.dataset.issue;
   const focusedClose = document.activeElement?.hasAttribute("data-close-issue");
   const focusedStep = document.activeElement?.dataset.issueStep;
   const focusedCopy = document.activeElement?.dataset.issueCopy;
+  const focusedWidth = document.activeElement?.hasAttribute("data-drawer-width");
   const focusedText = document.activeElement?.id === "issue-copy-text" ? document.activeElement : null;
   const selection = focusedText && [focusedText.selectionStart, focusedText.selectionEnd];
   if (changed) state.copyFeedback = null;
   panel.hidden = !state.issue;
   panel.dataset.issue = state.issue;
-  panel.dataset.project = state.projectId;
+  panel.dataset.project = ctx.projectId;
   panel.setAttribute("aria-modal", String(modal));
   $("#detail-backdrop").hidden = !modal;
   $("#workspace").inert = modal;
   $("#global-header").inert = modal;
   document.body.classList.toggle("issue-open", Boolean(state.issue));
   document.body.classList.toggle("issue-modal", modal);
+  document.body.classList.toggle("drawer-wide", Boolean(state.drawerWide));
   if (!state.issue) {
     if (changed) {
       const opener = state.detailOpener || previousIssue;
-      const link = $("#content").querySelector(`[data-issue="${CSS.escape(opener)}"]`);
+      const link = $("#content").querySelector(`[data-issue="${CSS.escape(opener)}"], [data-drawer-issue="${CSS.escape(opener)}"]`);
       (link || $("#content")).focus({ preventScroll: true });
       state.detailOpener = null;
     }
     return;
   }
-  const task = rows().tasks.find((item) => item.id === state.issue);
+  const task = ctx.rows.tasks.find((item) => item.id === state.issue);
   if (!task) state.copyFeedback = null;
-  if (task && state.pendingIssueVisit) {
+  if (task && state.pendingIssueVisit && !ctx.cross) {
     state.pendingIssueVisit = false;
-    recordRecent(state.projectId, task.id);
+    recordRecent(ctx.projectId, task.id);
     renderSidebar();
   }
-  const version = task && rows().versions.find((item) => item.id === task.version);
-  const details = task ? `<div class="detail-status">${lozenge(task.status)}${blockMark(task)}${ownerMark(task)}</div>
-    ${descriptionLine(task, true)}${progressLine(task)}
-    ${activityLine(task)}
+  const version = task && ctx.rows.versions.find((item) => item.id === task.version);
+  const phaseObj = task && ctx.rows.phases.find((item) => item.id === task.phase);
+  const phaseLabel = task ? (phaseObj && phaseObj.title !== phaseObj.id ? `${phaseObj.id} · ${phaseObj.title}` : task.phase) : "";
+  const agent = task ? taskAgent(ctx.project, task) : "";
+  const details = task ? `<div class="detail-status">${lozenge(task.status)}${agent ? `<span class="agent-pill ${agentPillClass(agent)}">${escape(agent)}</span>` : ""}${blockMark(task)}${ownerMark(task)}</div>
+    ${ctx.cross && ctx.project ? `<p class="note"><a href="${escape(projectHash(ctx.projectId, task.id))}">「${escape(ctx.project.name)}」ボードで開く →</a></p>` : ""}
+    ${descriptionLine(task, true)}${progressLine(task, ctx.snapshot)}
+    ${activityLine(task, ctx.snapshot)}
     ${prDetails(task, true)}
-    <dl class="detail-fields"><div><dt>段階</dt><dd>${escape(phaseTitle(task.phase))}</dd></div>${rows().versions.length ? `<div><dt>版</dt><dd>${versionBadge(task.version)}${version ? ` ${escape(version.title)}` : ""}</dd></div>` : ""}</dl>
+    <dl class="detail-fields"><div><dt>段階</dt><dd>${escape(phaseLabel)}</dd></div>${ctx.rows.versions.length ? `<div><dt>版</dt><dd>${versionBadge(task.version, ctx.snapshot)}${version ? ` ${escape(version.title)}` : ""}</dd></div>` : ""}</dl>
     ${task.raw_status != null ? `<dl class="detail-fields"><div><dt>元の状態</dt><dd>${escape(statusLabel(task.raw_status, sourceLabels))}</dd></div><div><dt>ラベル</dt><dd>${escape(task.label || "—")}</dd></div></dl><section class="detail-section"><h3>補足</h3><p class="prose">${escape(task.note) || "—"}</p></section>` : ""}
+    ${sessionRelationsHtml(task, ctx)}
     <section class="detail-section"><h3>完了条件</h3><p class="prose">${escape(task.done_when) || "—"}</p></section>
-    <section class="detail-section"><h3>依存先</h3>${detailDependencies(task.deps, "依存先はありません。")}</section>
-    <section class="detail-section"><h3>ブロック元</h3><p class="note">未完了の依存先</p>${detailDependencies(task.blocked_by, "ブロック元はありません。")}</section>`
-    : empty(state.snapshot?.last_good ? "課題が見つかりません。上の × または Esc で閉じられます。" : "データを取得すると、選択した課題が表示されます。");
+    <section class="detail-section"><h3>依存先</h3>${detailDependencies(task.deps, "依存先はありません。", ctx)}</section>
+    <section class="detail-section"><h3>ブロック元</h3><p class="note">未完了の依存先</p>${detailDependencies(task.blocked_by, "ブロック元はありません。", ctx)}</section>`
+    : empty(ctx.snapshot?.last_good ? "課題が見つかりません。上の × または Esc で閉じられます。" : "データを取得すると、選択した課題が表示されます。");
   const neighbors = issueNeighbors();
   const feedback = state.copyFeedback;
   const copy = task ? `<section class="issue-copy" aria-label="Claude に渡す"><div class="issue-copy-actions"><button type="button" class="text-button" data-issue-copy="key">キーをコピー</button><button type="button" class="text-button" data-issue-copy="handoff">Claude に渡す内容をコピー</button></div><p id="issue-copy-status" class="note copy-status" role="status" aria-live="polite" aria-atomic="true">${escape(feedback?.message)}</p><div id="issue-copy-fallback" ${feedback?.fallback ? "" : "hidden"}><label for="issue-copy-text">コピーする内容</label><textarea id="issue-copy-text" rows="6" readonly aria-describedby="issue-copy-status">${escape(feedback?.text)}</textarea></div></section>` : "";
-  panel.innerHTML = `<div class="detail-toolbar"><span class="issue-key">${escape(state.issue)}</span><button type="button" class="icon-button" data-close-issue aria-label="課題の詳細を閉じる（Esc）"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M6 18 18 6"/></svg></button></div><h2 id="issue-heading">${escape(task?.title || "課題の詳細")}</h2>
+  panel.innerHTML = `<div class="detail-toolbar"><span class="issue-key">${escape(state.issue)}</span><div class="detail-toolbar-actions"><button type="button" class="text-button" data-drawer-width>${state.drawerWide ? "標準幅" : "広く"}</button><button type="button" class="icon-button" data-close-issue aria-label="課題の詳細を閉じる（Esc）"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M6 18 18 6"/></svg></button></div></div><h2 id="issue-heading">${escape(task?.title || "課題の詳細")}</h2>
     <nav class="issue-navigation" aria-label="課題の前後移動"><button type="button" class="text-button" data-issue-step="-1" aria-keyshortcuts="k" ${neighbors.previous ? "" : "disabled"}>← 前の課題</button><button type="button" class="text-button" data-issue-step="1" aria-keyshortcuts="j" ${neighbors.next ? "" : "disabled"}>次の課題 →</button></nav>${copy}${details}`;
   if (changed) panel.scrollTop = 0;
   if (!changed && focusedText && feedback?.fallback) {
@@ -1057,6 +1403,7 @@ function renderIssuePanel() {
     textarea.focus({ preventScroll: true });
     textarea.setSelectionRange(...selection);
   } else if (!changed && focusedCopy) panel.querySelector(`[data-issue-copy="${CSS.escape(focusedCopy)}"]`)?.focus({ preventScroll: true });
+  else if (!changed && focusedWidth) panel.querySelector("[data-drawer-width]")?.focus({ preventScroll: true });
   else if (focusedStep) {
     const button = panel.querySelector(`[data-issue-step="${CSS.escape(focusedStep)}"]`);
     (button?.disabled ? panel.querySelector("[data-close-issue]") : button)?.focus({ preventScroll: true });
@@ -1104,12 +1451,15 @@ function closeShortcuts() {
   }
 }
 
-function detailDependencies(keys, emptyMessage) {
+function detailDependencies(keys, emptyMessage, ctx = drawerContext()) {
   const ids = splitKeys(keys);
   if (!ids.length) return `<p class="note">${emptyMessage}</p>`;
   return `<ul class="dependency-list">${ids.map((id) => {
-    const dependency = rows().tasks.find((task) => task.id === id);
-    return `<li>${issueLink(dependency || { id, title: "課題が見つかりません" })}${dependency ? lozenge(dependency.status) : ""}</li>`;
+    const dependency = ctx.rows.tasks.find((task) => task.id === id);
+    const link = ctx.cross
+      ? `<a class="issue-link" href="${escape(hashFor({ issue: id, projectId: ctx.projectId }))}" data-drawer-issue="${escape(id)}" data-drawer-project="${escape(ctx.projectId)}"><span class="issue-key">${escape(id)}</span><span class="issue-title">${escape(dependency?.title || "課題が見つかりません")}</span></a>`
+      : issueLink(dependency || { id, title: "課題が見つかりません" });
+    return `<li>${link}${dependency ? lozenge(dependency.status) : ""}</li>`;
   }).join("")}</ul>`;
 }
 
@@ -1199,8 +1549,38 @@ $("#global-search").addEventListener("keydown", (event) => {
     $(`#search-option-${state.searchIndex}`)?.scrollIntoView?.({ block: "nearest" });
   }
 });
+$("#content").addEventListener("pointerdown", () => { pointerDownInContent = true; });
+$("#content").addEventListener("mousedown", () => { pointerDownInContent = true; });
+const releaseContentPointer = () => {
+  if (!pointerDownInContent) return;
+  const finish = () => {
+    pointerDownInContent = false;
+    if (pendingBackgroundRender) {
+      pendingBackgroundRender = false;
+      applyBackgroundRender();
+    }
+  };
+  if (typeof setTimeout === "function") setTimeout(finish, 0);
+  else Promise.resolve().then(finish);
+};
+window.addEventListener("pointerup", releaseContentPointer);
+window.addEventListener("mouseup", releaseContentPointer);
+window.addEventListener("pointercancel", releaseContentPointer);
+$("#content").addEventListener("input", (event) => {
+  if (event.isComposing) return;
+  if (event.target.hasAttribute("data-qf-search")) { state.qfText = event.target.value; render(); }
+});
+$("#content").addEventListener("compositionend", (event) => {
+  if (event.target.hasAttribute("data-qf-search")) { state.qfText = event.target.value; render(); }
+});
 $("#content").addEventListener("change", (event) => {
   if (event.target.hasAttribute("data-group")) navigate({ group: event.target.value });
+  const displayKey = event.target.dataset.displayKey;
+  if (displayKey && Object.hasOwn(state.display, displayKey)) {
+    state.display[displayKey] = event.target.checked;
+    saveViewer();
+    render();
+  }
 });
 $("#content").addEventListener("toggle", (event) => {
   const key = event.target.dataset.collapse;
@@ -1209,19 +1589,57 @@ $("#content").addEventListener("toggle", (event) => {
   if (state.issue) renderIssuePanel();
 }, true);
 $("#content").addEventListener("click", (event) => {
-  if (event.target.closest("[data-star-project]")) return;
-  const button = event.target.closest("[data-sort]");
+  const target = eventElement(event);
+  if (!target || target.closest("[data-star-project]")) return;
+  const qfToggle = target.closest("[data-qf-toggle]");
+  if (qfToggle) {
+    if (qfToggle.dataset.qfToggle === "doing") state.qfDoing = !state.qfDoing;
+    else if (qfToggle.dataset.qfToggle === "owner") state.qfOwner = !state.qfOwner;
+    else if (qfToggle.dataset.qfToggle === "blocked") state.qfBlocked = !state.qfBlocked;
+    render();
+    return;
+  }
+  const qfAgent = target.closest("[data-qf-agent]");
+  if (qfAgent) {
+    const agent = qfAgent.dataset.qfAgent;
+    state.qfAgents = state.qfAgents.includes(agent)
+      ? state.qfAgents.filter((item) => item !== agent)
+      : [...state.qfAgents, agent];
+    render();
+    return;
+  }
+  if (target.closest("[data-qf-clear]")) {
+    state.qfText = "";
+    state.qfDoing = false;
+    state.qfOwner = false;
+    state.qfBlocked = false;
+    state.qfAgents = [];
+    render();
+    return;
+  }
+  if (target.closest("[data-display-toggle]")) {
+    state.displayMenuOpen = !state.displayMenuOpen;
+    render();
+    return;
+  }
+  const button = target.closest("[data-sort]");
   if (button) navigate({ sort: button.dataset.sort, direction: state.sort === button.dataset.sort ? state.direction === "asc" ? "desc" : "asc" : button.dataset.sort === "updated" ? "desc" : "asc", page: 1 });
-  const page = event.target.closest("[data-page]");
+  const page = target.closest("[data-page]");
   if (page) navigate({ page: Number(page.dataset.page) });
-  const row = event.target.closest("tr[data-project]");
-  if (row && !event.target.closest("a, button") && event.button === 0 && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey) {
+  const row = target.closest("tr[data-project]");
+  if (row && !target.closest("a, button") && event.button === 0 && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey) {
     navigate({ ...routeDefaults, view: "board", projectId: row.dataset.project });
   }
 });
 document.addEventListener("click", (event) => {
-  const star = event.target.closest("[data-star-project]");
+  const target = eventElement(event);
+  if (!target) return;
+  const star = target.closest("[data-star-project]");
   if (star) { toggleStar(star.dataset.starProject); return; }
+  if (state.displayMenuOpen && !target.closest(".display-menu-wrap") && !target.closest("[data-display-toggle]")) {
+    state.displayMenuOpen = false;
+    render();
+  }
   if (event.target.id === "sidebar-backdrop") closeSidebar();
   if (!event.target.closest("#global-search-form")) {
     closeSearch();
@@ -1229,11 +1647,16 @@ document.addEventListener("click", (event) => {
   if (event.target.closest(".skip-link")) {
     event.preventDefault(); $("#content").focus();
   }
+  const drawerLink = event.target.closest("a[data-drawer-issue]");
   const link = event.target.closest("a[data-issue]");
   const cross = event.target.closest("a[data-cross-issue]");
   const search = event.target.closest("[data-search-index]");
   if (!event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey && event.button === 0) {
-    if (cross) { event.preventDefault(); navigate(parseHash(projectHash(cross.dataset.project, cross.dataset.crossIssue))); }
+    if (drawerLink) {
+      event.preventDefault();
+      if (!state.issue) state.detailOpener = drawerLink.dataset.drawerIssue;
+      navigate({ issue: drawerLink.dataset.drawerIssue, projectId: drawerLink.dataset.drawerProject });
+    } else if (cross) { event.preventDefault(); navigate(parseHash(projectHash(cross.dataset.project, cross.dataset.crossIssue))); }
     else if (search) { event.preventDefault(); openSearchItem(Number(search.dataset.searchIndex)); }
     else if (link) {
       event.preventDefault();
@@ -1242,11 +1665,18 @@ document.addEventListener("click", (event) => {
     }
   }
   if (event.target.closest("#global-nav a")) closeSidebar();
+  if (event.target.closest("[data-drawer-width]")) {
+    state.drawerWide = !state.drawerWide;
+    saveViewer();
+    renderIssuePanel();
+    return;
+  }
   const copy = event.target.closest("[data-issue-copy]");
   if (copy) {
-    const task = rows().tasks.find((item) => item.id === state.issue);
+    const ctx = drawerContext();
+    const task = ctx.rows.tasks.find((item) => item.id === state.issue);
     if (!task) return;
-    const text = copy.dataset.issueCopy === "key" ? clipboardField(task.id) : issueCopyText(task);
+    const text = copy.dataset.issueCopy === "key" ? clipboardField(task.id) : issueCopyText(task, ctx);
     const feedback = { text, message: "", fallback: false };
     state.copyFeedback = feedback;
     $("#issue-copy-status").textContent = "";
@@ -1259,7 +1689,9 @@ document.addEventListener("click", (event) => {
   }
   const step = event.target.closest("[data-issue-step]");
   if (step && !step.disabled) moveIssue(Number(step.dataset.issueStep));
-  if (event.target.closest("[data-close-issue]") || event.target.id === "detail-backdrop") navigate({ issue: "" });
+  if (event.target.closest("[data-close-issue]") || event.target.id === "detail-backdrop") {
+    navigate(globalView() ? { issue: "", projectId: "" } : { issue: "" });
+  }
 });
 document.addEventListener("keydown", (event) => {
   if (event.isComposing) return;
@@ -1276,9 +1708,10 @@ document.addEventListener("keydown", (event) => {
     event.preventDefault(); toggleSidebar(); return;
   }
   if (event.key === "Escape") {
-    if (state.searchOpen) { event.preventDefault(); closeSearch(); }
+    if (state.displayMenuOpen) { event.preventDefault(); state.displayMenuOpen = false; render(); }
+    else if (state.searchOpen) { event.preventDefault(); closeSearch(); }
     else if (state.sidebarOpen) { event.preventDefault(); closeSidebar(); }
-    else if (state.issue) { event.preventDefault(); navigate({ issue: "" }); }
+    else if (state.issue) { event.preventDefault(); navigate(globalView() ? { issue: "", projectId: "" } : { issue: "" }); }
   }
   if (event.key === "/" && !editing && !event.ctrlKey && !event.metaKey && !event.altKey) {
     event.preventDefault();
@@ -1328,7 +1761,21 @@ events.addEventListener("project", async (event) => {
   if (state.projects.some((project) => project.id === id)) await Promise.all([refreshSummary(), refreshProject(id)]);
 });
 events.addEventListener("projects", refreshOverview);
-events.addEventListener("heartbeat", recheck);
+events.addEventListener("heartbeat", (event) => {
+  let payload = null;
+  try {
+    payload = event?.data ? JSON.parse(event.data) : null;
+  } catch { /* Ignore malformed heartbeat payloads. */ }
+  if (payload?.checked_at) {
+    if (state.snapshot) state.snapshot.checked_at = payload.checked_at;
+    for (const item of state.projectSummaries || []) item.checked_at = payload.checked_at;
+  }
+  if (payload?.unchanged === true && state.projects.length && !state.summaryError && !state.fetchError && !state.projectErrors.size) {
+    renderFreshness();
+  } else {
+    return recheck();
+  }
+});
 render();
 renderSidebarVisibility();
 start();

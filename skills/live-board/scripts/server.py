@@ -14,7 +14,7 @@ import threading
 import time
 from urllib.parse import unquote, urlsplit
 
-from adapters import ADAPTERS, session_projects
+from adapters import ADAPTERS, antigravity_projects, folder_name, session_projects
 from pr_status import (
     PRFetchError, PR_REFRESH_SECONDS, cache_result, enrich_snapshot,
     fetch_pull_requests, validate_repo,
@@ -311,6 +311,8 @@ class ProjectState:
         self.progress = {"items": {}, "errors": []}
         self.progress_revision = 0
         self.progress_checked_at = None
+        self.last_published_at = None
+        self._summary_cache = self._build_summary(None, None, None, self.activity, self.progress, self.history_warning)
         self.body = json_bytes({
             "last_good": None, "error": None, "source_mtime": None, "checked_at": None,
             "activity": self.activity, "activity_revision": self.activity_revision,
@@ -318,19 +320,49 @@ class ProjectState:
             "history_warning": self.history_warning,
         })
 
+    def _build_summary(self, good, error, source_mtime, activity, progress, history_warning):
+        tasks = good["rows"]["tasks"] if good else []
+        hidden = good.get("done_hidden", 0) if good else 0
+        counts = {status: sum(task["status"] == status for task in tasks)
+                  for status in ("todo", "doing", "blocked", "done")}
+        counts["done"] += hidden
+        summary = {
+            "id": self.config["id"], "name": self.config["name"], "adapter": self.config["adapter"],
+            "counts": counts if good else None, "total": len(tasks) + hidden if good else None,
+            "done_hidden": hidden if good else None,
+            "owner_wait": sum(task.get("raw_status") in ("p-owner", "p-sora") or task.get("ball") is True for task in tasks) if good else None,
+            "current_phase": good["meta"].get("current_phase") if good else None,
+            "source_mtime": source_mtime, "checked_at": self.checked_at,
+            "last_good_mtime": good["source_mtime"] if good else None,
+            "loaded_at": good["loaded_at"] if good else None,
+            "error": error, "warnings": (good.get("warnings", []) if good else []) + ([history_warning] if history_warning else []),
+            "style_warnings": good.get("style_warnings", []) if good else [],
+            "pr_summary": good["pr_summary"] if good else None,
+            "activity": {key: activity[key] for key in ("count", "errors", "unmatched")},
+            "progress": progress_summary(progress),
+        }
+        if self.config["adapter"] in ("claude-sessions", "antigravity-sessions"):
+            summary["session_active"] = good["meta"]["session_active"] if good else False
+        if self.config.get("agent"):
+            summary["agent"] = self.config["agent"]
+        return summary
+
+    def _build_activity(self, last_good):
+        cards = {task["id"] for task in last_good["rows"]["tasks"]} if last_good else set()
+        return {
+            "count": len(self.activity_items),
+            "items": [item for item in self.activity_items if item["card"] in cards],
+            "unmatched": [item for item in self.activity_items if item["card"] not in cards],
+            "errors": self.activity_errors,
+        }
+
     def _publish(self, last_good, error):
         checked_at = now()
         # An unlinked PR must lose its current status even between fetch cycles.
         numbers = linked_pr_numbers(last_good)
         results = {number: value for number, value in self.pr_results.items() if number in numbers}
         last_good = enrich_snapshot(last_good, self.config.get("github_repo"), results, checked_at)
-        cards = {task["id"] for task in last_good["rows"]["tasks"]} if last_good else set()
-        activity = {
-            "count": len(self.activity_items),
-            "items": [item for item in self.activity_items if item["card"] in cards],
-            "unmatched": [item for item in self.activity_items if item["card"] not in cards],
-            "errors": self.activity_errors,
-        }
+        activity = self._build_activity(last_good)
         activity_changed = activity != self.activity
         activity_revision = self.activity_revision + activity_changed
         self.history.save()
@@ -348,9 +380,13 @@ class ProjectState:
         self.pr_results = results
         self.error = error
         self.checked_at = checked_at
+        self.last_published_at = time.monotonic()
         self.body = body
         self.activity = activity
         self.activity_revision = activity_revision
+        self._summary_cache = self._build_summary(
+            last_good, error, self.source_mtime, activity, self.progress, self.history_warning
+        )
         return activity_changed or warning_changed
 
     def refresh_progress(self, tasks, force=False):
@@ -373,13 +409,17 @@ class ProjectState:
             changed = False
             progress_changed = False
             try:
+                adapter = self.config["adapter"]
                 source = Path(self.config["source"])
-                if self.config["adapter"] == "claude-sessions":
+                if adapter in ("claude-sessions", "antigravity-sessions"):
                     # Atomic child replacements need not change the folder mtime;
                     # time alone can also expire a session without any file write.
-                    result = session_result if session_result is not None else ADAPTERS["claude-sessions"](self.config)
+                    result = dict(session_result) if session_result is not None else dict(ADAPTERS[adapter](self.config))
+                    virtual_activity = result.pop("activity_items", [])
+                    if virtual_activity:
+                        self.activity_items = [*self.activity_items, *virtual_activity]
                     content_hash = hashlib.sha256(json_bytes(result)).digest()
-                    signature = ("claude-sessions", content_hash)
+                    signature = (adapter, content_hash)
                     updated = result["meta"]["updated"]
                     self.source_mtime = datetime.fromisoformat(updated).timestamp() if updated else 0
                     changed = signature != self.signature
@@ -391,6 +431,14 @@ class ProjectState:
                     content_due = self.content_checked_at is None or checked_at - self.content_checked_at >= CONTENT_CHECK_SECONDS
                     if signature == self.signature and self.error is None and not content_due:
                         progress_changed = self.refresh_progress(self.last_good["rows"]["tasks"])
+                        if (not progress_changed
+                                and not self.history.dirty
+                                and self._build_activity(self.last_good) == self.activity
+                                and self.history_warning == self.history.warning
+                                and self.last_published_at is not None
+                                and checked_at - self.last_published_at < CONTENT_CHECK_SECONDS):
+                            self.checked_at = now()
+                            return False
                         return self._publish(self.last_good, None) or progress_changed
                     content_hash = hashlib.sha256(source.read_bytes()).digest()
                     changed = signature != self.signature or content_hash != self.content_hash
@@ -398,6 +446,15 @@ class ProjectState:
                     result = None
                 if not changed and self.error is None:
                     progress_changed = self.refresh_progress(self.last_good["rows"]["tasks"])
+                    checked_at = time.monotonic()
+                    if (not progress_changed
+                            and not self.history.dirty
+                            and self._build_activity(self.last_good) == self.activity
+                            and self.history_warning == self.history.warning
+                            and self.last_published_at is not None
+                            and checked_at - self.last_published_at < CONTENT_CHECK_SECONDS):
+                        self.checked_at = now()
+                        return False
                     return self._publish(self.last_good, None) or progress_changed
                 self.signature = signature
                 self.content_hash = content_hash
@@ -473,38 +530,18 @@ class ProjectState:
 
     def snapshot(self):
         with self.lock:
-            return json.loads(self.body)
+            data = json.loads(self.body)
+            if self.checked_at is not None:
+                data["checked_at"] = self.checked_at
+            return data
 
     def snapshot_bytes(self):
         with self.lock:
             return self.body
 
     def summary(self):
-        state = self.snapshot()
-        good = state["last_good"]
-        tasks = good["rows"]["tasks"] if good else []
-        hidden = good.get("done_hidden", 0) if good else 0
-        counts = {status: sum(task["status"] == status for task in tasks)
-                  for status in ("todo", "doing", "blocked", "done")}
-        counts["done"] += hidden
-        summary = {
-            "id": self.config["id"], "name": self.config["name"], "adapter": self.config["adapter"],
-            "counts": counts if good else None, "total": len(tasks) + hidden if good else None,
-            "done_hidden": hidden if good else None,
-            "owner_wait": sum(task.get("raw_status") in ("p-owner", "p-sora") or task.get("ball") is True for task in tasks) if good else None,
-            "current_phase": good["meta"].get("current_phase") if good else None,
-            "source_mtime": state["source_mtime"], "checked_at": state["checked_at"],
-            "last_good_mtime": good["source_mtime"] if good else None,
-            "loaded_at": good["loaded_at"] if good else None,
-            "error": state["error"], "warnings": (good.get("warnings", []) if good else []) + ([state["history_warning"]] if state["history_warning"] else []),
-            "style_warnings": good.get("style_warnings", []) if good else [],
-            "pr_summary": good["pr_summary"] if good else None,
-            "activity": {key: state["activity"][key] for key in ("count", "errors", "unmatched")},
-            "progress": progress_summary(state["progress"]),
-        }
-        if self.config["adapter"] == "claude-sessions":
-            summary["session_active"] = good["meta"]["session_active"] if good else False
-        return summary
+        with self.lock:
+            return {**self._summary_cache, "checked_at": self.checked_at}
 
 
 def project_configs(config):
@@ -529,7 +566,7 @@ def project_configs(config):
             or not Path(project["activity_dir"]).is_absolute()
         ):
             raise ValueError("activity_dir は空でない絶対パスにしてください。")
-        if project["adapter"] == "claude-sessions" and "hidden" in project:
+        if project["adapter"] in ("claude-sessions", "antigravity-sessions") and "hidden" in project:
             hidden = project["hidden"]
             if not isinstance(hidden, list) or any(
                 not isinstance(path, str) or not Path(path).is_absolute() for path in hidden
@@ -568,57 +605,113 @@ class Board:
             self.revisions[project_id] += 1
             self.condition.notify_all()
 
+    def _expand_config(self, config, known_folders):
+        if config["adapter"] == "claude-sessions":
+            providers = [item for item in self.configs if item["adapter"] == "claude-sessions"]
+            if len(providers) > 1:
+                config = {**config, "session_providers": providers}
+            try:
+                expanded, failed_sources = session_projects(config)
+                current_ids = {item["id"] for item, _result in expanded}
+                preserved = {project.config["id"]: (project.config, None)
+                             for project in self.projects.values()
+                             if project.config["adapter"] == "claude-sessions"
+                             and any(provider["source"] in failed_sources for provider in
+                                     project.config.get("session_providers", [project.config]))}
+                # A partial read must not replace last-good provenance or content.
+                expanded = [preserved.get(item["id"], (item, result)) for item, result in expanded]
+                expanded.extend(entry for project_id, entry in preserved.items() if project_id not in current_ids)
+                return expanded
+            except Exception as error:
+                if not isinstance(error, (OSError, ValueError)):
+                    LOGGER.error("セッションの展開に失敗しました（%s）。", type(error).__name__)
+                return [(project.config, None) for project in self.projects.values()
+                        if project.config["adapter"] == "claude-sessions"]
+        if config["adapter"] == "antigravity-sessions":
+            try:
+                expanded, _failed = antigravity_projects(config, known_folders=known_folders)
+                return expanded
+            except Exception as error:
+                if not isinstance(error, (OSError, ValueError)):
+                    LOGGER.error("Antigravity セッションの展開に失敗しました（%s）。", type(error).__name__)
+                return [(project.config, None) for project in self.projects.values()
+                        if project.config["adapter"] == "antigravity-sessions"]
+        return [(config, None)]
+
+    @staticmethod
+    def _merge_session_results(existing, incoming):
+        if existing is None or incoming is None:
+            return existing if incoming is None else incoming
+        tasks = [*existing["rows"]["tasks"], *incoming["rows"]["tasks"]]
+        phases = {}
+        for phase in [*existing["rows"]["phases"], *incoming["rows"]["phases"]]:
+            if phase["id"] not in phases:
+                phases[phase["id"]] = {**phase, "order": len(phases)}
+        for phase in phases.values():
+            children = [task for task in tasks if task["phase"] == phase["id"]]
+            phase["status"] = next((value for value in ("doing", "blocked", "todo")
+                                    if any(task["status"] == value for task in children)), "done")
+        return {
+            "rows": {"phases": list(phases.values()), "versions": [], "tasks": tasks},
+            "meta": {
+                "product": existing["meta"]["product"],
+                "updated": max(existing["meta"]["updated"], incoming["meta"]["updated"]),
+                "current_phase": "",
+                "session_active": existing["meta"]["session_active"] or incoming["meta"]["session_active"],
+            },
+            "done_hidden": existing.get("done_hidden", 0) + incoming.get("done_hidden", 0),
+            "warnings": list(dict.fromkeys([*existing.get("warnings", []), *incoming.get("warnings", [])])),
+            "style_warnings": [],
+            "activity_items": [*existing.get("activity_items", []), *incoming.get("activity_items", [])],
+        }
+
     def refresh_projects(self, initial=False):
         projects, changed = {}, set()
-        providers = [config for config in self.configs if config["adapter"] == "claude-sessions"]
-        sessions_expanded = False
+        known_folders, claude_expanded, sessions_done = {}, None, False
+        for config in self.configs:
+            if config["adapter"] == "claude-sessions" and not sessions_done:
+                sessions_done = True
+                claude_expanded = self._expand_config(config, known_folders)
+                for item, _result in claude_expanded:
+                    if item.get("session_project"):
+                        known_folders.setdefault(folder_name(item["session_project"]).lower(), item["session_project"])
+        merged_entries = {}
+        sessions_inserted = False
+        session_adapters = {"claude-sessions", "antigravity-sessions"}
         for config in self.configs:
             if config["adapter"] == "claude-sessions":
-                if sessions_expanded:
+                if sessions_inserted:
                     continue
-                sessions_expanded = True
-                if len(providers) > 1:
-                    config = {**config, "session_providers": providers}
-                try:
-                    expanded, failed_sources = session_projects(config)
-                    current_ids = {item["id"] for item, result in expanded}
-                    preserved = {project.config["id"]: (project.config, None)
-                                 for project in self.projects.values()
-                                 if project.config["adapter"] == "claude-sessions"
-                                 and any(provider["source"] in failed_sources for provider in
-                                         project.config.get("session_providers", [project.config]))}
-                    # A partial read must not replace last-good provenance or content.
-                    expanded = [preserved.get(item["id"], (item, result)) for item, result in expanded]
-                    expanded.extend(entry for project_id, entry in preserved.items() if project_id not in current_ids)
-                except Exception as error:
-                    if not isinstance(error, (OSError, ValueError)):
-                        LOGGER.error("セッションの展開に失敗しました（%s）。", type(error).__name__)
-                    # Preserve last-good folders on read failure; their checks
-                    # publish the existing per-project error state.
-                    expanded = [(project.config, None) for project in self.projects.values()
-                                if project.config["adapter"] == "claude-sessions"]
+                sessions_inserted = True
+                expanded = claude_expanded or []
             else:
-                expanded = [(config, None)]
+                expanded = self._expand_config(config, known_folders)
             for item, result in expanded:
                 project_id = item["id"]
-                if project_id in projects:
+                if project_id in merged_entries:
+                    prev_item, prev_result = merged_entries[project_id]
+                    if prev_item["adapter"] in session_adapters and item["adapter"] in session_adapters:
+                        merged_entries[project_id] = (prev_item, self._merge_session_results(prev_result, result))
+                        continue
                     raise ValueError("展開後のプロジェクトIDが重複しています。")
-                project = self.projects.get(project_id)
-                if project is None:
-                    project = ProjectState(item, self.history)
-                else:
-                    project.config = item
-                source_revision = project.source_revision
-                try:
-                    project_changed = project.check(session_result=result)
-                except Exception as error:
-                    LOGGER.error("プロジェクトの確認に失敗しました（%s）。", type(error).__name__)
-                    project_changed = project.report_check_error(error)
-                if project_changed:
-                    changed.add(project_id)
-                    if project.source_revision != source_revision:
-                        self.pr_wakeup.set()
-                projects[project_id] = project
+                merged_entries[project_id] = (item, result)
+        for project_id, (item, result) in merged_entries.items():
+            project = self.projects.get(project_id)
+            if project is None:
+                project = ProjectState(item, self.history)
+            else:
+                project.config = item
+            source_revision = project.source_revision
+            try:
+                project_changed = project.check(session_result=result)
+            except Exception as error:
+                LOGGER.error("プロジェクトの確認に失敗しました（%s）。", type(error).__name__)
+                project_changed = project.report_check_error(error)
+            if project_changed:
+                changed.add(project_id)
+                if project.source_revision != source_revision:
+                    self.pr_wakeup.set()
+            projects[project_id] = project
         with self.condition:
             if list(projects) != list(self.projects):
                 self.catalog_revision += 1
@@ -813,7 +906,7 @@ class Handler(BaseHTTPRequestHandler):
                 for project_id in changed:
                     self.wfile.write(f"event: project\ndata: {json.dumps(project_id)}\n\n".encode("utf-8"))
             elif not catalog_changed:
-                self.wfile.write(b"event: heartbeat\ndata: {}\n\n")
+                self.wfile.write(f"event: heartbeat\ndata: {json.dumps({'checked_at': now(), 'unchanged': True})}\n\n".encode("utf-8"))
             self.wfile.flush()
 
 

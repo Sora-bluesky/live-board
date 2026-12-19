@@ -16,7 +16,9 @@ live-board records the task list of each Claude Code session through the plugin'
 - Live updates through server-sent events (SSE), checking source files every second.
 - Last good data on read errors, with source age, stale/connection warnings and validation errors.
 - Card description age and the oldest in-progress description; age alone does not trigger a warning.
-- A cross-project personal view with in-progress tasks and tasks waiting for the owner.
+- A cross-project personal view (`#for-you?tab=board`) with a Jira-style Kanban board, dynamic `Group by` swimlanes, expandable right side drawer, in-progress tasks, and tasks waiting for the owner.
+- Multi-select quick filters: combinable agent chips (with agent-scoped plan ledger filtering) plus independent owner-waiting, blocked, and plan-ledger filter pills.
+- Antigravity session tracking (`antigravity-sessions` adapter, read-only), automatically merged with Claude Code sessions sharing the same working folder.
 - Optional file-count progress and activity reported by running jobs.
 - Optional GitHub PR/CI status through authenticated `gh`, with status mismatches and failing CI warnings.
 
@@ -77,8 +79,8 @@ Open <http://127.0.0.1:8795/>. Stop with `Ctrl+C`. Always pass `--config`; `proj
 | --- | --- |
 | `id` | Unique project identifier. |
 | `name` | Display name. |
-| `adapter` | `winsmux-backlog`, `wbs-cards` or `claude-sessions`. |
-| `source` | Absolute path to the YAML backlog, WBS JSON or sessions folder. |
+| `adapter` | `winsmux-backlog`, `wbs-cards`, `claude-sessions` or `antigravity-sessions`. |
+| `source` | Absolute path to the YAML backlog, WBS JSON, Claude sessions folder or Antigravity data folder. |
 | `hidden` | Optional array of absolute folder paths to hide; `claude-sessions` only. Paths use the same normalization as session grouping (case-insensitive on Windows). |
 | `build_py` | Absolute path to a trusted local Python module; required by `winsmux-backlog`. |
 | `github_repo` | Optional GitHub repository in `owner/name` form for PR status. |

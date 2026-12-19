@@ -71,6 +71,24 @@ class ClaudeSessionsTests(unittest.TestCase):
         self.assertEqual(result["warnings"] + result["style_warnings"], [])
         self.assertEqual(result["rows"]["versions"], [])
 
+    def test_old_worktree_records_group_under_their_repository(self):
+        repo = absolute_path("work/winsmux-next")
+        self.write("main", project=repo, tasks=[self.task()])
+        self.write("first", project=repo + "/.claude/worktrees/dazzling-lamport-aba234", tasks=[self.task()])
+        second = repo + "/.claude/worktrees/fix-stale-core-route-af8658"
+        if os.name == "nt":
+            second = second.replace("/", "\\").replace(".claude\\worktrees", ".CLAUDE\\Worktrees")
+        self.write("second", project=second, tasks=[self.task()])
+        # A separate repository inside a worktree (a submodule) keeps its own project.
+        self.write("nested", project=repo + "/.claude/worktrees/topic/vendor/lib", tasks=[self.task()])
+        board = Board({"projects": [self.project]})
+        self.assertEqual(sorted(project.config["name"] for project in board.projects.values()), ["lib", "winsmux-next"])
+        (project,) = [project for project in board.projects.values() if project.config["name"] == "winsmux-next"]
+        self.assertEqual(len(project.snapshot()["last_good"]["rows"]["tasks"]), 3)
+        shown = json.dumps([project.config["id"], project.config["name"], project.snapshot()["last_good"]["rows"]["phases"]])
+        for name in ("worktrees", "dazzling", "fix-stale"):
+            self.assertNotIn(name, shown)
+
     def test_stable_url_safe_ids_and_normalized_folder_grouping(self):
         normalized = absolute_path("work/alpha")
         value = absolute_path("work/My Project_日本")
@@ -445,10 +463,14 @@ class ClaudeSessionsTests(unittest.TestCase):
         board.refresh_projects()
         self.assertEqual(list(board.projects), [alpha, beta])
         with mock.patch("adapters.datetime", wraps=datetime) as dates:
-            dates.now.return_value = self.now + timedelta(days=8)
+            dates.now.return_value = self.now + timedelta(days=2)
             board.refresh_projects()
         self.assertEqual(set(board.projects), {alpha})
         self.assertEqual(set(board.revisions), {alpha})
+        with mock.patch("adapters.datetime", wraps=datetime) as dates:
+            dates.now.return_value = self.now + timedelta(days=8)
+            board.refresh_projects()
+        self.assertEqual(set(board.projects), set())
 
     def test_folder_fingerprint_dates_and_history_are_independent_and_persisted(self):
         self.write(tasks=[self.task()])
@@ -531,13 +553,13 @@ class ClaudeSessionsTests(unittest.TestCase):
         task = state.snapshot()["last_good"]["rows"]["tasks"][0]
         self.assertEqual((task["title"], task["status"], task["label"]), ("作業中のセッション", "todo", "休止中"))
 
-    def test_recent_ended_and_running_sessions_stay_but_old_ended_are_hidden(self):
+    def test_recent_ended_and_active_sessions_stay_while_expired_are_hidden(self):
         self.write("recent", ended_at=(self.now - timedelta(hours=23)).isoformat(), tasks=[self.task()])
         self.write("old", ended_at=(self.now - timedelta(days=1, seconds=1)).isoformat(), tasks=[self.task()])
         self.write("stale", updated_at=(self.now - timedelta(days=7, seconds=1)).isoformat(), tasks=[self.task()])
         self.write("active", updated_at=(self.now - timedelta(days=6)).isoformat(), tasks=[self.task()])
         tasks = claude_sessions(self.project)["rows"]["tasks"]
-        self.assertEqual([task["id"] for task in tasks], ["active:1", "recent:1", "stale:1"])
+        self.assertEqual([task["id"] for task in tasks], ["active:1", "recent:1"])
         self.assertEqual(len(list(self.folder.glob("*.json"))), 4)
 
     def test_expiry_boundaries_and_no_file_change(self):
@@ -550,20 +572,22 @@ class ClaudeSessionsTests(unittest.TestCase):
             self.assertEqual(state.summary()["total"], 2)
             dates.now.return_value = self.now + timedelta(seconds=1)
             self.assertTrue(state.check())
-            self.assertEqual(state.summary()["total"], 1)
+            self.assertEqual(state.summary()["total"], 0)
 
-    def test_running_sessions_never_expire_by_age(self):
-        self.write("running", started_at=(self.now - timedelta(days=60)).isoformat(),
-                   updated_at=(self.now - timedelta(days=30)).isoformat(), tasks=[self.task()])
-        board = Board({"projects": [self.project]})
-        self.assertEqual(len(board.projects), 1)
-        state = next(iter(board.projects.values()))
-        self.assertEqual(state.summary()["total"], 1)
-        with mock.patch("adapters.datetime", wraps=datetime) as dates:
-            dates.now.return_value = self.now + timedelta(days=90)
-            board.refresh_projects()
-        self.assertIs(next(iter(board.projects.values())), state)
-        self.assertEqual(state.summary()["total"], 1)
+    def test_stale_unended_sessions_demote_to_paused_and_expire_after_seven_days(self):
+        self.write("fresh", updated_at=(self.now - timedelta(hours=11)).isoformat(), tasks=[self.task()])
+        self.write("stale", updated_at=(self.now - timedelta(hours=13)).isoformat(),
+                   waiting_for_user=True, tasks=[self.task()])
+        result = claude_sessions(self.project)
+        tasks = {task["id"]: task for task in result["rows"]["tasks"]}
+        self.assertEqual((tasks["fresh:1"]["status"], tasks["fresh:1"]["label"]), ("doing", ""))
+        self.assertEqual((tasks["stale:1"]["status"], tasks["stale:1"]["label"]), ("todo", "休止中"))
+        self.assertTrue(result["meta"]["session_active"])
+        (self.folder / "fresh.json").unlink()
+        only_stale = claude_sessions(self.project)
+        self.assertFalse(only_stale["meta"]["session_active"])
+        self.write("stale", updated_at=(self.now - timedelta(days=7, seconds=1)).isoformat(), tasks=[self.task()])
+        self.assertEqual(claude_sessions(self.project)["rows"]["tasks"], [])
 
     def test_missing_source_is_empty_and_hooks_can_populate_it(self):
         self.folder.rmdir()
