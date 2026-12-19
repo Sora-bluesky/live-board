@@ -16,7 +16,9 @@ live-boardは、プラグインのhookで各Claude Codeセッションの作業�
 - 正本ファイルを1秒ごとに確認し、SSEで変更を通知する自動更新。
 - 読込失敗時に保持した最後の正常な内容と、正本の経過時間・確認遅延や切断の警告・検証エラー。
 - カードの記述が変わっていない時間と、進行中カードの最も古い記述の経過時間。時間だけでは警告しません。
-- プロジェクトをまたぐ「あなた向け」画面で、進行中の課題と自分待ちの課題。
+- プロジェクトをまたぐ「あなた向け」横断カンバン（`#for-you?tab=board`）で、動的な `Group by` スイムレーン、展開できる右サイドドロワー、進行中の課題と自分待ちの課題。
+- 複数同時選択できるクイックフィルタ（エージェント別の複数選択チップ、選択エージェントに連動する計画台帳フィルタ、独立した「自分待ちのみ」「ブロックのみ」「計画台帳」ピル）。
+- Antigravity セッションの読み取り専用追跡（`antigravity-sessions` アダプター）。同じ作業フォルダーの Claude Code セッションと自動で1つのプロジェクトに統合。
 - 任意のファイル数による進捗と、実行中ジョブからの通知。
 - 認証済みの `gh` による任意のGitHub PR・CI状態と、課題との食い違いやCI失敗の警告。
 
@@ -77,8 +79,8 @@ python skills/live-board/scripts/server.py --config projects.local.json --port 8
 | --- | --- |
 | `id` | 重複しないプロジェクト識別子。 |
 | `name` | 表示名。 |
-| `adapter` | `winsmux-backlog`、`wbs-cards`、`claude-sessions`。 |
-| `source` | バックログのYAML、WBS JSON、セッションフォルダーの絶対パス。 |
+| `adapter` | `winsmux-backlog`、`wbs-cards`、`claude-sessions`、`antigravity-sessions`。 |
+| `source` | バックログのYAML、WBS JSON、Claudeセッションフォルダー、またはAntigravityデータフォルダーの絶対パス。 |
 | `hidden` | 任意。非表示にするフォルダーの絶対パスの配列。`claude-sessions` のみ。セッションのグループ化と同じ方法でパスを正規化します（Windowsでは大文字・小文字を区別しません）。 |
 | `build_py` | 信頼するローカルPythonモジュールの絶対パス。`winsmux-backlog` では必須。 |
 | `github_repo` | 任意。PR状態を取得するGitHubリポジトリを `owner/name` 形式で指定。 |

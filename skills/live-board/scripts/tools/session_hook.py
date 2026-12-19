@@ -43,11 +43,27 @@ def sanitize_text(text):
     return redact_text(text)
 
 
+def main_worktree(marker):
+    """Map a linked worktree's `.git` file to its main repository folder, or None."""
+    try:
+        if not marker.is_file():
+            return None
+        text = marker.read_text(encoding="utf-8").strip()
+        if not text.startswith("gitdir:"):
+            return None
+        gitdir = marker.parent / text[len("gitdir:"):].strip()
+        common = (gitdir / (gitdir / "commondir").read_text(encoding="utf-8").strip()).resolve()
+        return str(common.parent) if common.name == ".git" else None
+    except (OSError, ValueError):
+        return None
+
+
 def project_root(cwd):
     path = Path(cwd).absolute()
     for directory in (path, *path.parents):
-        if (directory / ".git").exists():
-            return str(directory)
+        marker = directory / ".git"
+        if marker.exists():
+            return main_worktree(marker) or str(directory)
     return cwd
 
 
@@ -159,9 +175,10 @@ def prune_sessions(folder, now):
                 record = json.load(stream)
             if record.get("schema") != 1 or record.get("session_id") != path.stem:
                 continue
-            if not record.get("ended_at"):
+            stamp_raw = record.get("ended_at") or record.get("updated_at")
+            if not isinstance(stamp_raw, str) or not stamp_raw:
                 continue
-            timestamp = datetime.fromisoformat(record["ended_at"])
+            timestamp = datetime.fromisoformat(stamp_raw)
             if timestamp.tzinfo is not None and timestamp < cutoff:
                 path.unlink()
         except Exception:

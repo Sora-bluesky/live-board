@@ -1331,11 +1331,20 @@ async function activity() {
   }
   snapshot.activity = { count: 1, items: [entry], errors: [], unmatched: [] };
   snapshot.activity_revision++;
+  snapshot.last_good.rows.tasks[0].status = "doing";
   await refresh();
-  ui.run('navigate({ projectId: "second" })');
+  ui.run('navigate({ view: "for-you", homeTab: "doing" })');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(ui.element("#content").innerHTML, /activity-line/);
+  assert.match(ui.element("#content").innerHTML, /いま: 試験 &lt;script&gt;/);
+  const beforeHeartbeat = ui.requests.length;
+  await ui.events.heartbeat({ data: JSON.stringify({ checked_at: new Date(currentTime).toISOString(), unchanged: true }) });
+  assert.equal(ui.requests.length, beforeHeartbeat, "Unchanged SSE heartbeat must not refetch all projects");
+  assert.equal(ui.run("state.projectSummaries[0].checked_at"), new Date(currentTime).toISOString());
+  ui.run('navigate({ view: "board", projectId: "second" })');
   await new Promise(resolve => setImmediate(resolve));
   assert.doesNotMatch(ui.element("#content").innerHTML, /activity-line/, "Identical task ids in other projects must not inherit activity");
-  console.log("PASS activity: board/list/backlog/detail, activity-only SSE, safe text, live age and ten-minute boundary, recovery/removal, file errors and unmatched ids");
+  console.log("PASS activity: board/list/backlog/detail/for-you, activity-only SSE, safe text, live age and ten-minute boundary, recovery/removal, unchanged heartbeat, file errors and unmatched ids");
 }
 
 // Run with `node tests/test_app.cjs layout`; PLAYWRIGHT_MODULE and
@@ -1955,13 +1964,13 @@ async function descriptionProgress() {
 }
 
 async function sessionFolderProjects() {
-  const projects = [{ id: "first", name: "Configured" }, { id: "alpha-123abc", name: "alpha" }, { id: "beta-456def", name: "beta" }];
-  const summary = (project, active, updated) => ({ ...project, adapter: "claude-sessions", session_active: active,
+  const projects = [{ id: "first", name: "Configured" }, { id: "alpha-123abc", name: "alpha" }, { id: "beta-456def", name: "beta" }, { id: "ag-root1234", name: "GM Root" }];
+  const summary = (project, active, updated, adapter = "claude-sessions") => ({ ...project, adapter, session_active: active,
     counts: { todo: 0, doing: active ? 1 : 0, blocked: 0, done: 0 }, total: 1, owner_wait: 0,
     source_mtime: updated, loaded_at: "2026-11-09T00:00:00Z", error: null, warnings: [] });
-  const summaries = [{ ...summary(projects[0], false, 1), adapter: "wbs-cards" }, summary(projects[1], true, 10), summary(projects[2], false, 100)];
+  const summaries = [{ ...summary(projects[0], false, 1), adapter: "wbs-cards" }, summary(projects[1], true, 10), summary(projects[2], false, 100), summary(projects[3], true, 50, "antigravity-sessions")];
   const ui = await app("#projects", {}, { projects, summaries });
-  assert.deepEqual(Array.from(ui.run("directoryProjects().map(project => project.id)")), ["alpha-123abc", "beta-456def", "first"]);
+  assert.deepEqual(Array.from(ui.run("directoryProjects().map(project => project.id)")), ["ag-root1234", "alpha-123abc", "beta-456def", "first"]);
   const sidebar = () => ui.element("#nav-projects").innerHTML;
   assert.ok(sidebar().indexOf("alpha-123abc") < sidebar().indexOf("beta-456def"));
   ui.run("toggleStar('alpha-123abc'); navigate({ view: 'for-you', homeTab: 'doing' })");
@@ -1974,7 +1983,7 @@ async function sessionFolderProjects() {
   ui.snapshots[gamma.id].last_good.rows.tasks[0].status = "doing";
   ui.snapshots[gamma.id].last_good.rows.tasks[0].title = "New folder task";
   await ui.events.projects();
-  assert.deepEqual(Array.from(ui.run("directoryProjects().map(project => project.id)")), [gamma.id, "alpha-123abc", "beta-456def", "first"]);
+  assert.deepEqual(Array.from(ui.run("directoryProjects().map(project => project.id)")), ["ag-root1234", gamma.id, "alpha-123abc", "beta-456def", "first"]);
   assert.ok(sidebar().indexOf(gamma.id) < sidebar().indexOf("alpha-123abc"));
   assert.match(ui.element("#content").innerHTML, /New folder task/);
   ui.run("navigate({ view: 'board', projectId: 'gamma-789abc' })");
@@ -2001,11 +2010,235 @@ async function sessionFolderProjects() {
   console.log("PASS session folders: active/update ordering, live catalog SSE, sidebar, For you, stars, recents, removal and heartbeat recovery");
 }
 
+async function boardUxBrushup() {
+  const projects = [
+    { id: "ag-alpha", name: "alpha-folder" },
+    { id: "proj-beta", name: "beta-folder" },
+  ];
+  const summaries = [
+    { id: "ag-alpha", name: "alpha-folder", adapter: "claude-sessions", session_active: true, counts: { todo: 0, doing: 2, blocked: 1, done: 0 }, total: 3, owner_wait: 1, source_mtime: 200, loaded_at: "2026-12-18T00:00:00Z", error: null, warnings: [] },
+    { id: "proj-beta", name: "beta-folder", adapter: "wbs-cards", session_active: false, counts: { todo: 1, doing: 0, blocked: 0, done: 0 }, total: 1, owner_wait: 0, source_mtime: 100, loaded_at: "2026-12-18T00:00:00Z", error: null, warnings: [] },
+  ];
+  const agAlphaSnapshot = {
+    last_good: {
+      loaded_at: "2026-12-18T00:00:00Z",
+      meta: { product: "alpha-folder", updated: "2026-12-18T00:00:00Z", current_phase: "" },
+      rows: {
+        phases: [
+          { id: "親GM", title: "親GM", order: 0 },
+          { id: "子セッション", title: "子セッション", order: 1 },
+          { id: "alpha-folder", title: "alpha-folder", order: 2 },
+        ],
+        versions: [],
+        tasks: [
+          { id: "1111aaaa", title: "Parent GM Orchestrator", status: "doing", raw_status: "p-run", phase: "親GM", version: "", note: "1111aaaa · step 4", label: "", done_when: "", deps: "", blocked_by: "", ready: "no" },
+          { id: "2222bbbb", title: "Child AG Worker", status: "blocked", raw_status: "p-owner", phase: "子セッション", version: "", note: "2222bbbb · 親:1111aaaa · step 2", label: "質問待ち", done_when: "", deps: "", blocked_by: "", ready: "no" },
+          { id: "3333cccc:t1", title: "Claude Code Task", status: "doing", raw_status: "p-run", phase: "alpha-folder", version: "", note: "3333cccc", label: "", done_when: "", deps: "", blocked_by: "", ready: "no" },
+        ],
+      },
+    },
+    activity: {
+      items: [{ card: "1111aaaa", step: "編集", detail: "app.js", heartbeat_at: new Date().toISOString() }],
+      errors: [],
+    },
+    error: null,
+    checked_at: new Date().toISOString(),
+  };
+  const betaSnapshot = {
+    last_good: {
+      loaded_at: "2026-12-18T00:00:00Z",
+      meta: { product: "beta-folder", updated: "2026-12-18T00:00:00Z", current_phase: "P1" },
+      rows: {
+        phases: [{ id: "P1", title: "Phase 1", order: 0 }],
+        versions: [],
+        tasks: [
+          { id: "B1", title: "Beta Kanban Task", status: "todo", phase: "P1", version: "", label: "", done_when: "", deps: "", blocked_by: "", ready: "yes" },
+          { id: "B2", title: "Codex Review Task", status: "todo", phase: "P1", version: "", note: "codex runner", label: "", done_when: "", deps: "", blocked_by: "", ready: "yes" },
+          { id: "B4", title: "Blocked Dep Task", status: "blocked", phase: "P1", version: "", note: "", label: "他待ち", done_when: "", deps: "B1", blocked_by: "B1", ready: "no" },
+        ],
+      },
+    },
+    error: null,
+    checked_at: new Date().toISOString(),
+  };
+  const ui = await app("#for-you?tab=board", { "ag-alpha": agAlphaSnapshot, "proj-beta": betaSnapshot }, {
+    projects,
+    summaries,
+  });
+  const html = () => ui.element("#content").innerHTML;
+  assert.equal(ui.element("#project-name").textContent, "すべてのボード（横断カンバン）");
+  assert.match(html(), /Parent GM Orchestrator/);
+  assert.match(html(), /Claude Code Task/);
+  assert.match(html(), /Beta Kanban Task/);
+  assert.match(html(), /live-pulse/);
+  assert.match(html(), /agent-ag/);
+  assert.match(html(), /agent-claude/);
+  assert.match(html(), /<span class="agent-pill agent-plan">計画台帳<\/span>/);
+
+  // Group by folder, parent, agent on cross-board Kanban
+  ui.run('navigate({ group: "folder" })');
+  assert.match(html(), /data-collapse="cross:folder:ag-alpha"/);
+  assert.match(html(), /data-collapse="cross:folder:proj-beta"/);
+  ui.run('navigate({ group: "parent" })');
+  assert.match(html(), /親:1111aaaa · Parent GM Orchestrator/);
+  ui.run('navigate({ group: "agent" })');
+  assert.match(html(), /data-collapse="cross:agent:Antigravity"/);
+  assert.match(html(), /data-collapse="cross:agent:Claude"/);
+
+  // Quick filters (1-row bar): counts, aria-pressed toggles, re-click restore, clear, keyword search, and pointer-press SSE protection
+  ui.run('navigate({ group: "none" })');
+  const contentClick = (matches) => ui.element("#content").listeners.click({ target: { closest: selector => matches[selector] || null }, button: 0, preventDefault() {} });
+  assert.match(html(), /6 \/ 6 件を表示/);
+
+  // 1) doing pill toggle + re-click restore
+  contentClick({ "[data-qf-toggle]": { dataset: { qfToggle: "doing" } } });
+  assert.match(html(), /2 \/ 6 件を表示/);
+  assert.match(html(), /data-qf-toggle="doing" aria-pressed="true"/);
+  assert.match(html(), /Parent GM Orchestrator/);
+  assert.match(html(), /Claude Code Task/);
+  assert.doesNotMatch(html(), /Child AG Worker|Beta Kanban Task|Codex Review Task|Blocked Dep Task/);
+  contentClick({ "[data-qf-toggle]": { dataset: { qfToggle: "doing" } } });
+  assert.match(html(), /6 \/ 6 件を表示/);
+  assert.match(html(), /data-qf-toggle="doing" aria-pressed="false"/);
+
+  // 2) owner ("自分待ち") and blocked ("ブロック") independent pills + combined + clear
+  contentClick({ "[data-qf-toggle]": { dataset: { qfToggle: "owner" } } });
+  assert.match(html(), /1 \/ 6 件を表示/);
+  assert.match(html(), /data-qf-toggle="owner" aria-pressed="true"/);
+  assert.match(html(), /Child AG Worker/);
+  assert.doesNotMatch(html(), /Parent GM Orchestrator|Beta Kanban Task|Blocked Dep Task/);
+
+  contentClick({ "[data-qf-toggle]": { dataset: { qfToggle: "owner" } } });
+  assert.match(html(), /6 \/ 6 件を表示/);
+  assert.match(html(), /data-qf-toggle="owner" aria-pressed="false"/);
+
+  contentClick({ "[data-qf-toggle]": { dataset: { qfToggle: "blocked" } } });
+  assert.match(html(), /1 \/ 6 件を表示/);
+  assert.match(html(), /data-qf-toggle="blocked" aria-pressed="true"/);
+  assert.match(html(), /Blocked Dep Task/);
+  assert.doesNotMatch(html(), /Child AG Worker|Parent GM Orchestrator|Beta Kanban Task/);
+
+  // Combining both owner + blocked pills includes both sets
+  contentClick({ "[data-qf-toggle]": { dataset: { qfToggle: "owner" } } });
+  assert.match(html(), /2 \/ 6 件を表示/);
+  assert.match(html(), /Child AG Worker/);
+  assert.match(html(), /Blocked Dep Task/);
+
+  contentClick({ "[data-qf-clear]": {} });
+  assert.match(html(), /6 \/ 6 件を表示/);
+
+  // 3) Agent & 計画台帳 pills (Antigravity / Claude / Codex / 計画台帳) support multi-select + toggle off
+  contentClick({ "[data-qf-agent]": { dataset: { qfAgent: "Antigravity" } } });
+  assert.match(html(), /2 \/ 6 件を表示/);
+  assert.match(html(), /data-qf-agent="Antigravity" aria-pressed="true"/);
+  assert.match(html(), /Parent GM Orchestrator/);
+  assert.match(html(), /Child AG Worker/);
+  assert.doesNotMatch(html(), /Claude Code Task|Codex Review Task/);
+
+  // Combining Antigravity + 計画台帳 scopes 計画台帳 to projects owned by Antigravity (excludes unrelated 計画台帳!)
+  // First verify proj-beta (no project.agent) is excluded when Antigravity + 計画台帳 are both active
+  contentClick({ "[data-qf-agent]": { dataset: { qfAgent: "計画台帳" } } });
+  assert.match(html(), /2 \/ 6 件を表示/);
+  assert.match(html(), /data-qf-agent="Antigravity" aria-pressed="true"/);
+  assert.match(html(), /data-qf-agent="計画台帳" aria-pressed="true"/);
+  assert.match(html(), /Parent GM Orchestrator/);
+  assert.doesNotMatch(html(), /Beta Kanban Task|Blocked Dep Task|Claude Code Task|Codex Review Task/);
+
+  // When proj-beta is owned by Antigravity (project.agent = "Antigravity"), its 計画台帳 cards appear alongside Antigravity sessions
+  ui.run('state.projectSummaries.find((p) => p.id === "proj-beta").agent = "Antigravity"; render();');
+  assert.match(html(), /4 \/ 6 件を表示/);
+  assert.match(html(), /Parent GM Orchestrator/);
+  assert.match(html(), /Beta Kanban Task/);
+  assert.match(html(), /Blocked Dep Task/);
+  assert.doesNotMatch(html(), /Claude Code Task|Codex Review Task/);
+  ui.run('delete state.projectSummaries.find((p) => p.id === "proj-beta").agent; render();');
+
+  // Re-clicking Antigravity leaves only 計画台帳 active
+  contentClick({ "[data-qf-agent]": { dataset: { qfAgent: "Antigravity" } } });
+  assert.match(html(), /2 \/ 6 件を表示/);
+  assert.match(html(), /data-qf-agent="Antigravity" aria-pressed="false"/);
+  assert.match(html(), /data-qf-agent="計画台帳" aria-pressed="true"/);
+  assert.doesNotMatch(html(), /Parent GM Orchestrator|Claude Code Task|Codex Review Task/);
+
+  // Re-clicking 計画台帳 restores all 6 tasks
+  contentClick({ "[data-qf-agent]": { dataset: { qfAgent: "計画台帳" } } });
+  assert.match(html(), /6 \/ 6 件を表示/);
+  assert.match(html(), /data-qf-agent="計画台帳" aria-pressed="false"/);
+
+  // Claude & Codex single-select + clear
+  contentClick({ "[data-qf-agent]": { dataset: { qfAgent: "Claude" } } });
+  assert.match(html(), /1 \/ 6 件を表示/);
+  assert.match(html(), /data-qf-agent="Claude" aria-pressed="true"/);
+  assert.match(html(), /Claude Code Task/);
+
+  contentClick({ "[data-qf-agent]": { dataset: { qfAgent: "Codex" } } });
+  assert.match(html(), /2 \/ 6 件を表示/);
+  assert.match(html(), /data-qf-agent="Claude" aria-pressed="true"/);
+  assert.match(html(), /data-qf-agent="Codex" aria-pressed="true"/);
+  assert.match(html(), /Codex Review Task/);
+
+  contentClick({ "[data-qf-clear]": {} });
+  assert.match(html(), /6 \/ 6 件を表示/);
+
+  // 4) Keyword search input & clear
+  ui.element("#content").listeners.input({ isComposing: false, target: { hasAttribute: name => name === "data-qf-search", value: "Beta Kanban" } });
+  assert.match(html(), /1 \/ 6 件を表示/);
+  assert.match(html(), /Beta Kanban Task/);
+  contentClick({ "[data-qf-clear]": {} });
+  assert.match(html(), /6 \/ 6 件を表示/);
+
+  // 5) Background SSE project update during pointerdown -> click -> pointerup preserves pill toggle
+  ui.element("#content").listeners.pointerdown();
+  assert.equal(ui.run("pointerDownInContent"), true);
+  betaSnapshot.last_good.loaded_at = "2026-12-18T00:05:00Z";
+  betaSnapshot.last_good.rows.tasks.push({ id: "B3", title: "Live SSE Task", status: "doing", phase: "P1", version: "", label: "", done_when: "", deps: "", blocked_by: "", ready: "no" });
+  await ui.events.project({ data: '"proj-beta"' });
+  assert.equal(ui.run("pendingBackgroundRender"), true, "Background SSE render defers while pointer is down");
+  assert.doesNotMatch(html(), /Live SSE Task/);
+  contentClick({ "[data-qf-toggle]": { dataset: { qfToggle: "doing" } } });
+  assert.match(html(), /data-qf-toggle="doing" aria-pressed="true"/);
+  ui.listeners.pointerup();
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(ui.run("pointerDownInContent"), false);
+  assert.match(html(), /3 \/ 7 件を表示/);
+  assert.match(html(), /Live SSE Task/);
+  contentClick({ "[data-qf-clear]": {} });
+
+  // Display settings persistence
+  contentClick({ "[data-display-toggle]": {} });
+  assert.match(html(), /display-popover/);
+  ui.element("#content").listeners.change({ target: { hasAttribute: () => false, dataset: { displayKey: "footer" }, checked: false } });
+  assert.doesNotMatch(html(), /card-footer/);
+  const reloaded = await app("#for-you?tab=board", { "ag-alpha": agAlphaSnapshot, "proj-beta": betaSnapshot }, {
+    projects, summaries, storage: ui.storage,
+  });
+  assert.doesNotMatch(reloaded.element("#content").innerHTML, /card-footer/);
+
+  // Cross-board Side Drawer + width toggle without leaving #for-you?tab=board
+  ui.click({ "a[data-drawer-issue]": { dataset: { drawerIssue: "1111aaaa", drawerProject: "ag-alpha" } } });
+  assert.equal(ui.run("state.view"), "for-you");
+  assert.equal(ui.run("state.homeTab"), "board");
+  assert.equal(ui.element("#issue-panel").hidden, false);
+  assert.match(ui.element("#issue-panel").innerHTML, /配下セッション（1件）/);
+  assert.match(ui.element("#issue-panel").innerHTML, /Child AG Worker/);
+  assert.match(html(), /board-card selected/);
+
+  ui.click({ "[data-drawer-width]": {} });
+  assert.equal(ui.element("body").classList.contains("drawer-wide"), true);
+  assert.ok(ui.storage.get("live-board.viewer").includes('"drawerWide":true'));
+
+  ui.click({ "[data-close-issue]": {} });
+  assert.equal(ui.element("#issue-panel").hidden, true);
+  assert.equal(ui.run("state.homeTab"), "board");
+  console.log("PASS board UX brushup: cross-board, swimlanes, quick filters, display settings, and cross-board drawer verified");
+}
+
 async function main() {
   const selection = process.argv[2] || "all";
-  assert.ok(["all", "filters", "owner", "issue-navigation", "clipboard-verbatim", "issue-copy-performance", "issue-copy", "shortcuts", "projects", "directory", "wbs", "unknown-statuses", "layout", "presentation", "compact-directory", "navigation", "search-click", "cross-project-errors", "directory-times", "project-dates", "pr", "activity"].includes(selection), `Unknown test selection: ${selection}`);
+  assert.ok(["all", "filters", "owner", "issue-navigation", "clipboard-verbatim", "issue-copy-performance", "issue-copy", "shortcuts", "projects", "directory", "wbs", "unknown-statuses", "layout", "presentation", "compact-directory", "navigation", "search-click", "cross-project-errors", "directory-times", "project-dates", "pr", "activity", "board-ux"].includes(selection), `Unknown test selection: ${selection}`);
   if (selection === "layout") await layout();
   if (selection === "all") await codeReload();
+  if (selection === "all" || selection === "board-ux") await boardUxBrushup();
   if (selection === "all") await sessionFolderProjects();
   if (selection === "all") await stickyOffsets();
   if (selection === "all") await visibleLabels();

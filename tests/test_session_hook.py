@@ -82,6 +82,21 @@ class SessionHookTests(unittest.TestCase):
         (self.cwd.parent / ".git").mkdir()
         self.assertEqual(self.send()["project"], str(self.cwd.parent))
 
+    def test_git_worktrees_resolve_to_main_repository(self):
+        main = self.root / "main repo"
+        git = lambda *args: subprocess.run(["git", "-C", str(main), *args], check=True,
+                                           capture_output=True, text=True)
+        main.mkdir()
+        git("init", "-q")
+        git("-c", "user.name=t", "-c", "user.email=", "commit", "-q", "--allow-empty", "-m", "init")
+        inside = main / ".claude" / "worktrees" / "dazzling-lamport-aba234"
+        outside = self.root / "elsewhere" / "fix-branch-af8658"
+        git("worktree", "add", "-q", str(inside))
+        git("worktree", "add", "-q", str(outside))
+        (outside / "nested").mkdir()
+        for cwd in (main, inside, outside / "nested"):
+            self.assertEqual(Path(hook.project_root(str(cwd))), main)
+
     def test_resume_compact_keep_tasks_clear_removes_them(self):
         tasks = self.tool("TodoWrite", {"todos": self.todos()})["tasks"]
         for source in ("resume", "compact"):
@@ -314,7 +329,7 @@ class SessionHookTests(unittest.TestCase):
         current = self.send()
         now = datetime.now(timezone.utc)
         folder = self.path.parent
-        for name, days, ended in (("old", 8, True), ("stale", 8, False), ("recent", 6, True)):
+        for name, days, ended in (("old", 8, True), ("stale", 8, False), ("recent", 6, True), ("active", 6, False)):
             stamp = (now - timedelta(days=days)).isoformat()
             record = {**current, "session_id": name, "updated_at": current["updated_at"] if ended else stamp,
                       "ended_at": stamp if ended else None}
@@ -324,26 +339,32 @@ class SessionHookTests(unittest.TestCase):
             (folder / name).write_text(content, encoding="utf-8", newline="\n")
         self.send()
         self.assertFalse((folder / "old.json").exists())
-        self.assertTrue((folder / "stale.json").exists())
+        self.assertFalse((folder / "stale.json").exists())
         self.assertTrue((folder / "recent.json").exists())
+        self.assertTrue((folder / "active.json").exists())
         for name, content in untouched.items():
             self.assertEqual((folder / name).read_text(encoding="utf-8"), content)
 
-    def test_retention_boundary_uses_end_time_only(self):
+    def test_retention_boundary_uses_end_or_update_time(self):
         current = self.send()
         now = datetime.now(timezone.utc)
-        for name, ended in (("boundary", now - timedelta(days=7)),
-                            ("expired", now - timedelta(days=7, seconds=1)),
-                            ("running", None)):
+        cases = (
+            ("boundary", (now - timedelta(days=30)).isoformat(), (now - timedelta(days=7)).isoformat()),
+            ("expired", (now - timedelta(days=30)).isoformat(), (now - timedelta(days=7, seconds=1)).isoformat()),
+            ("running_boundary", (now - timedelta(days=7)).isoformat(), None),
+            ("running_expired", (now - timedelta(days=7, seconds=1)).isoformat(), None),
+        )
+        for name, updated_at, ended_at in cases:
             record = {**current, "session_id": name,
                       "started_at": (now - timedelta(days=60)).isoformat(),
-                      "updated_at": (now - timedelta(days=30)).isoformat(),
-                      "ended_at": ended.isoformat() if ended else None}
+                      "updated_at": updated_at,
+                      "ended_at": ended_at}
             (self.path.parent / f"{name}.json").write_text(json.dumps(record), encoding="utf-8", newline="\n")
         hook.prune_sessions(self.path.parent, now)
         self.assertTrue((self.path.parent / "boundary.json").exists())
         self.assertFalse((self.path.parent / "expired.json").exists())
-        self.assertTrue((self.path.parent / "running.json").exists())
+        self.assertTrue((self.path.parent / "running_boundary.json").exists())
+        self.assertFalse((self.path.parent / "running_expired.json").exists())
 
     def test_run_well_under_one_second(self):
         started = time.perf_counter()
